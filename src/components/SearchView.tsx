@@ -113,7 +113,7 @@ export function SearchView() {
   const chartTracks = chart.map((c) => c.track);
 
   return (
-    <div className="p-6 md:p-8 pb-32 max-w-[1400px] mx-auto">
+    <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28 max-w-[1400px] mx-auto">
       {/* Search Bar matching Screenshot 2 */}
       <div className="relative mb-4">
         <Search className="w-5 h-5 text-zinc-400 absolute left-5 top-1/2 -translate-y-1/2 pointer-events-none" />

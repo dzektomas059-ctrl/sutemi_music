@@ -28,7 +28,7 @@
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: 'Plus Jakarta Sans', 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
-    overflow-x: hidden;
+    overflow: hidden;
   }
 }
 
@@ -45,10 +45,10 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom thin dark scrollbars */
+/* Custom dark scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-track {
@@ -56,12 +56,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.2);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.36);
 }
 
 /* Mask fade for wave feed and circular wheel */

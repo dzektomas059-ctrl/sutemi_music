@@ -94,7 +94,7 @@ export function PodcastsView() {
     .slice(0, 6);
 
   return (
-    <div className="p-6 md:p-8 pb-32 max-w-[1400px] mx-auto space-y-8">
+    <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28 max-w-[1400px] mx-auto space-y-8">
       <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h1 className="text-3xl font-extrabold text-white tracking-tight">Книги и подкасты</h1>

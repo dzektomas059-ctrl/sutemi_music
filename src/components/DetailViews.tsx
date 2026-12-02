@@ -97,7 +97,7 @@ export function DetailViews() {
 
   if (selectedGenre) {
     return (
-      <div className="p-6 md:p-8 pb-28">
+      <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28">
         {backButton}
         <div
           className="rounded-3xl p-8 mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4"
@@ -138,7 +138,7 @@ export function DetailViews() {
     const tracks = loadedAlbum.tracks || [];
     const saved = isAlbumSaved(loadedAlbum.id);
     return (
-      <div className="p-6 md:p-8 pb-28">
+      <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28">
         {backButton}
         <div className="flex flex-col sm:flex-row gap-6 items-start sm:items-end mb-8">
           <MediaArtwork
@@ -213,7 +213,7 @@ export function DetailViews() {
     };
 
     return (
-      <div className="p-6 md:p-8 pb-28">
+      <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28">
         {backButton}
         <div className="flex flex-col sm:flex-row gap-6 items-start sm:items-end mb-8">
           <MediaArtwork
@@ -283,7 +283,7 @@ export function DetailViews() {
     const saved = isArtistSaved(loadedArtist.id);
     const tracks = loadedArtist.topTracks || [];
     return (
-      <div className="p-6 md:p-8 pb-28">
+      <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28">
         {backButton}
         <div className="flex flex-col sm:flex-row gap-6 items-start sm:items-center mb-8">
           <MediaArtwork

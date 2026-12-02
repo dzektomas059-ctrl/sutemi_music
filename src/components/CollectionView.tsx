@@ -131,7 +131,7 @@ export function CollectionView() {
   const bookmarkedConcerts = CONCERTS_CATALOG.filter((c) => Boolean(concertBookmarks[c.id]));
 
   return (
-    <div className="p-6 md:p-8 pb-32 max-w-[1400px] mx-auto">
+    <div className="px-6 pt-6 pb-36 md:px-8 md:pt-8 md:pb-28 max-w-[1400px] mx-auto">
       <input
         ref={coverInputRef}
         type="file"
@@ -148,7 +148,7 @@ export function CollectionView() {
       </header>
 
       {/* Tabs */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-3 mb-7">
+      <div className="flex items-center gap-2 overflow-x-auto md:flex-wrap pb-3 mb-7">
         {TABS.map((tab) => {
           const active = collectionTab === tab.id;
           return (

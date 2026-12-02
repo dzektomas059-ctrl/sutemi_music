@@ -63,6 +63,11 @@ function buildResolutionPatch(
 
 export default function App() {
   const activeSection = usePlayerStore((s) => s.activeSection);
+  const collectionTab = usePlayerStore((s) => s.collectionTab);
+  const selectedAlbumId = usePlayerStore((s) => s.selectedAlbum?.id ?? null);
+  const selectedArtistId = usePlayerStore((s) => s.selectedArtist?.id ?? null);
+  const selectedPlaylistId = usePlayerStore((s) => s.selectedPlaylist?.id ?? null);
+  const selectedGenreId = usePlayerStore((s) => s.selectedGenre?.id ?? null);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const volume = usePlayerStore((s) => s.volume);
@@ -83,8 +88,23 @@ export default function App() {
   const retryMapRef = useRef<Map<string, number>>(new Map());
   const failedSourcesMapRef = useRef<Map<string, Set<string>>>(new Map());
   const lastManualSwitchNonceRef = useRef<number>(usePlayerStore.getState().manualSwitchNonce);
+  const mainRef = useRef<HTMLElement>(null);
   const queueLength = usePlayerStore((s) => s.queue.length);
   const queueIndex = usePlayerStore((s) => s.queueIndex);
+
+  // Reset main scroll position when switching views or tabs so new sections don't stay stuck at bottom
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+  }, [
+    activeSection,
+    collectionTab,
+    selectedAlbumId,
+    selectedArtistId,
+    selectedPlaylistId,
+    selectedGenreId,
+  ]);
 
   // Hydrate IndexedDB on mount
   useEffect(() => {
@@ -746,10 +766,13 @@ export default function App() {
   }, []);
 
   return (
-    <div className="h-screen w-screen bg-black text-white flex flex-col md:flex-row overflow-hidden">
+    <div className="h-screen h-[100dvh] w-full bg-black text-white flex flex-col md:flex-row overflow-hidden">
       <Sidebar />
 
-      <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative bg-black">
+      <main
+        ref={mainRef}
+        className="flex-1 min-h-0 md:h-full overflow-y-auto overflow-x-hidden overscroll-y-contain relative bg-black"
+      >
         {activeSection === 'wave' && <MyWaveView />}
         {activeSection === 'search' && <SearchView />}
         {activeSection === 'trends' && <TrendsView />}

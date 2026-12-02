@@ -104,7 +104,7 @@ export function MiniPlayer() {
   return (
     <footer
       aria-label="Мини-плеер"
-      className="fixed bottom-[56px] md:bottom-0 left-0 md:left-[224px] right-0 z-30 bg-[#121214]/95 backdrop-blur-2xl border-t border-white/[0.08]"
+      className="fixed bottom-[58px] md:bottom-0 left-0 md:left-[224px] right-0 z-30 bg-[#121214]/95 backdrop-blur-2xl border-t border-white/[0.08]"
     >
       {/* Top interactive seek line */}
       <div
