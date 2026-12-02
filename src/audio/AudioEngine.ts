@@ -189,7 +189,12 @@ class WebAudioEngine {
     return `/api/audio-proxy?url=${encodeURIComponent(track.audioUrl)}`;
   }
 
-  async loadAndPlay(track: Track, shouldPlay: boolean, seekSeconds = 0) {
+  async loadAndPlay(
+    track: Track,
+    shouldPlay: boolean,
+    seekSeconds = 0,
+    options?: { immediateCut?: boolean }
+  ) {
     const playableUrl = this.resolvePlayableUrl(track);
     const isSameStream =
       this.currentTrack?.id === track.id && this.currentAudioUrl === playableUrl;
@@ -235,7 +240,7 @@ class WebAudioEngine {
       return;
     }
 
-    const crossfadeSec = this.eqSettings?.crossfadeSeconds ?? 0;
+    const crossfadeSec = options?.immediateCut ? 0 : (this.eqSettings?.crossfadeSeconds ?? 0);
     const prevDeck = this.activeDeck;
     const nextDeck: 'A' | 'B' = prevDeck === 'A' ? 'B' : 'A';
     const nextEl = nextDeck === 'A' ? this.deckA : this.deckB;
@@ -249,11 +254,13 @@ class WebAudioEngine {
       prevEl && Number.isFinite(prevEl.duration) && prevEl.duration > 0
         ? prevEl.duration
         : track.duration || 0;
-    const effectiveCrossfade = computeEffectiveCrossfade(
-      crossfadeSec,
-      prevDur,
-      Boolean(this.eqSettings?.allowShortCrossfade)
-    );
+    const effectiveCrossfade = options?.immediateCut
+      ? 0
+      : computeEffectiveCrossfade(
+          crossfadeSec,
+          prevDur,
+          Boolean(this.eqSettings?.allowShortCrossfade)
+        );
 
     this.activeDeck = nextDeck;
     nextEl.src = playableUrl;

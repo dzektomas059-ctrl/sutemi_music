@@ -10,8 +10,10 @@ import {
   beginWaveRequest,
   fetchFilteredWaveBatch,
   isCurrentWaveRequest,
+  prewarmWheelWaves,
   replenishWaveQueueIfNeeded,
 } from './utils/waveLoader';
+import { WAVE_PRESETS } from './data/seedCatalog';
 import { isResolvableWaveTrack } from './utils/playbackMath';
 import { useLibraryStore } from './store/useLibraryStore';
 import { usePlayerStore } from './store/usePlayerStore';
@@ -80,6 +82,7 @@ export default function App() {
   const consecutivePreviewSkipsRef = useRef<number>(0);
   const retryMapRef = useRef<Map<string, number>>(new Map());
   const failedSourcesMapRef = useRef<Map<string, Set<string>>>(new Map());
+  const lastManualSwitchNonceRef = useRef<number>(usePlayerStore.getState().manualSwitchNonce);
   const queueLength = usePlayerStore((s) => s.queue.length);
   const queueIndex = usePlayerStore((s) => s.queueIndex);
 
@@ -199,6 +202,14 @@ export default function App() {
         }
       } catch {
         // Keep queue unchanged if network is temporarily unavailable
+      } finally {
+        if (!cancelled) {
+          window.setTimeout(() => {
+            if (cancelled) return;
+            const latest = usePlayerStore.getState();
+            void prewarmWheelWaves(WAVE_PRESETS, latest.waveSettings, () => cancelled);
+          }, 900);
+        }
       }
     };
 
@@ -417,68 +428,74 @@ export default function App() {
       if (state.queue.length <= 1) return;
 
       const allowYt = state.appSettings.enableYoutubeFallback !== false;
-      const offsets = [1, 2, 3];
 
-      void (async () => {
-        for (const offset of offsets) {
-          const latestState = usePlayerStore.getState();
-          if (latestState.queue.length <= 1) break;
-          let idx = latestState.queueIndex + offset;
-          if (idx >= latestState.queue.length) {
-            if (latestState.repeatMode === 'all' || latestState.activeSection === 'wave') {
-              idx = idx % latestState.queue.length;
-            } else {
-              continue;
-            }
-          }
-          const next = latestState.queue[idx];
-          if (
-            !next ||
-            next.id === currentTrack.id ||
-            next.isPodcastEpisode ||
-            next.source === 'local' ||
-            next.source === 'navidrome' ||
-            next.audioUrl.startsWith('blob:')
-          ) {
-            continue;
-          }
-
-          const previewUrl =
-            next.previewUrl ||
-            (next.source === 'deezer' || next.source === 'itunes' ? next.audioUrl : '');
-
-          if (!next.resolvedSource && !prefetchedIdsRef.current.has(next.id)) {
-            prefetchedIdsRef.current.add(next.id);
-            const res = await resolvePlaybackApi({
-              artist: next.artist,
-              title: next.title,
-              previewUrl,
-              duration: next.duration,
-              allowYoutube: allowYt,
-              youtubeVideoId: next.youtubeVideoId,
-              preferredSource: 'auto',
-            });
-            if (res && res.resolvedSource !== 'none' && res.audioUrl) {
-              usePlayerStore
-                .getState()
-                .patchTrackResolution(next.id, buildResolutionPatch(res, next));
-            }
-          }
-
-          if (offset <= 2 && !warmedHeadIdsRef.current.has(next.id)) {
-            warmedHeadIdsRef.current.add(next.id);
-            void prefetchHeadApi({
-              artist: next.artist,
-              title: next.title,
-              previewUrl,
-              duration: next.duration,
-              allowYoutube: allowYt,
-              youtubeVideoId: next.youtubeVideoId,
-            });
+      const prefetchOffset = async (offset: number) => {
+        const latestState = usePlayerStore.getState();
+        if (latestState.queue.length <= 1) return;
+        let idx = latestState.queueIndex + offset;
+        if (idx >= latestState.queue.length) {
+          if (latestState.repeatMode === 'all' || latestState.activeSection === 'wave') {
+            idx = idx % latestState.queue.length;
+          } else {
+            return;
           }
         }
+        const next = latestState.queue[idx];
+        if (
+          !next ||
+          next.id === currentTrack.id ||
+          next.isPodcastEpisode ||
+          next.source === 'local' ||
+          next.source === 'navidrome' ||
+          next.audioUrl.startsWith('blob:')
+        ) {
+          return;
+        }
+
+        const previewUrl =
+          next.previewUrl ||
+          (next.source === 'deezer' || next.source === 'itunes' ? next.audioUrl : '');
+
+        if (!next.resolvedSource && !prefetchedIdsRef.current.has(next.id)) {
+          prefetchedIdsRef.current.add(next.id);
+          const res = await resolvePlaybackApi({
+            artist: next.artist,
+            title: next.title,
+            previewUrl,
+            duration: next.duration,
+            allowYoutube: allowYt,
+            youtubeVideoId: next.youtubeVideoId,
+            preferredSource: 'auto',
+          });
+          if (res && res.resolvedSource !== 'none' && res.audioUrl) {
+            usePlayerStore
+              .getState()
+              .patchTrackResolution(next.id, buildResolutionPatch(res, next));
+          }
+        }
+
+        if (offset <= 2 && !warmedHeadIdsRef.current.has(next.id)) {
+          warmedHeadIdsRef.current.add(next.id);
+          void prefetchHeadApi({
+            artist: next.artist,
+            title: next.title,
+            previewUrl,
+            duration: next.duration,
+            allowYoutube: allowYt,
+            youtubeVideoId: next.youtubeVideoId,
+          });
+        }
+      };
+
+      void (async () => {
+        await Promise.all([prefetchOffset(1), prefetchOffset(2)]);
+        await prefetchOffset(3);
       })();
     };
+
+    const currentSwitchNonce = usePlayerStore.getState().manualSwitchNonce;
+    const isManualCut = currentSwitchNonce !== lastManualSwitchNonceRef.current;
+    lastManualSwitchNonceRef.current = currentSwitchNonce;
 
     const alreadyResolved =
       (Boolean(currentTrack.resolvedSource) &&
@@ -501,7 +518,7 @@ export default function App() {
       if (st.activeSection === 'wave' && currentTrack.source !== 'seed') {
         st.submitRotorFeedback('trackStarted', currentTrack, 0);
       }
-      void audioEngine.loadAndPlay(currentTrack, true);
+      void audioEngine.loadAndPlay(currentTrack, true, 0, { immediateCut: isManualCut });
       void recordHistory(currentTrack);
       triggerNextPrefetch();
       return;
@@ -561,7 +578,7 @@ export default function App() {
           if (latestState.activeSection === 'wave') {
             latestState.submitRotorFeedback('trackStarted', updatedTrack, 0);
           }
-          await audioEngine.loadAndPlay(updatedTrack, true);
+          await audioEngine.loadAndPlay(updatedTrack, true, 0, { immediateCut: isManualCut });
           void recordHistory(updatedTrack);
         } else if (
           latest.audioUrl &&
@@ -573,7 +590,7 @@ export default function App() {
           if (latestState.activeSection === 'wave') {
             latestState.submitRotorFeedback('trackStarted', latest, 0);
           }
-          await audioEngine.loadAndPlay(latest, true);
+          await audioEngine.loadAndPlay(latest, true, 0, { immediateCut: isManualCut });
           void recordHistory(latest);
         } else if (
           onlyFullInWave &&
@@ -586,7 +603,7 @@ export default function App() {
           return;
         } else if (latest.audioUrl) {
           consecutivePreviewSkipsRef.current = 0;
-          await audioEngine.loadAndPlay(latest, true);
+          await audioEngine.loadAndPlay(latest, true, 0, { immediateCut: isManualCut });
           void recordHistory(latest);
         } else {
           const store = usePlayerStore.getState();

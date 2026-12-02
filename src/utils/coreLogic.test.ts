@@ -1026,6 +1026,114 @@ test('resolveWheelTargetIndex always resolves exact post-toggle entry index with
   assert.equal(resolveWheelTargetIndex(entriesNoBack, 'my-wave', 'wheel-shake'), 4);
 });
 
+import {
+  WavePoolCache,
+  buildWaveCacheKey,
+  pickInstantShakeCandidate,
+  pickUnplayedWaveBatch,
+} from './waveCache';
+
+test('WavePoolCache enforces TTL expiry, staleness threshold, and LRU eviction while ignoring seed tracks', () => {
+  const settings: WaveSettings = {
+    activity: 'any',
+    character: 'any',
+    mood: 'happy',
+    language: 'russian',
+    onlyFullTracksInWave: true,
+  };
+  const keyA = buildWaveCacheKey(
+    { id: 'wave-rock', artistName: undefined, artistId: undefined, isDuo: false },
+    settings
+  );
+  const keyB = buildWaveCacheKey(
+    { id: 'wave-artist-morgen', artistName: 'MORGENSHTERN', artistId: undefined, isDuo: false },
+    settings
+  );
+  assert.notEqual(keyA, keyB);
+
+  const mkTrack = (id: string, artist: string, title: string, source: 'soundcloud' | 'seed' = 'soundcloud'): Track => ({
+    id,
+    title,
+    artist,
+    duration: 185,
+    coverUrl: '',
+    audioUrl: `/api/soundcloud/stream/${id}`,
+    source,
+    resolvedSource: source === 'seed' ? undefined : 'soundcloud',
+  });
+
+  const cache = new WavePoolCache({ ttlMs: 1000, maxEntries: 2 });
+  cache.set(keyA, 'wave-rock', [mkTrack('s1', 'Seed', 'SeedSong', 'seed')], 100);
+  assert.equal(cache.hasFresh(keyA, 150), false); // seeds should never populate cache
+
+  cache.set(keyA, 'wave-rock', [mkTrack('t1', 'Кино', 'Группа крови')], 100);
+  cache.set(keyB, 'wave-artist-morgen', [mkTrack('t2', 'MORGENSHTERN', 'Cadillac')], 200);
+  // Access keyA at t=300 so keyB becomes LRU oldest
+  assert.equal(cache.get(keyA, 300)?.tracks[0].id, 't1');
+  assert.equal(cache.isStale(keyA, 150, 300), true); // 300 - 100 > 150
+  assert.equal(cache.isStale(keyB, 150, 300), false); // 300 - 200 <= 150
+
+  // Insert 3rd entry at t=400 -> evicts keyB (LRU lastAccessedAt=200)
+  cache.set('k3', 'wave-indie', [mkTrack('t3', 'Дайте танк (!)', 'Утро')], 400);
+  assert.equal(cache.get(keyB, 450), null);
+  assert.equal(cache.get(keyA, 450)?.tracks[0].id, 't1');
+
+  // After TTL expires (100 + 1001 = 1101)
+  assert.equal(cache.get(keyA, 1200), null);
+});
+
+test('pickUnplayedWaveBatch and pickInstantShakeCandidate prioritize unplayed ready full tracks from another artist', () => {
+  const readyTrackA: Track = {
+    id: 'sc-1',
+    title: 'Трек А',
+    artist: 'Артист А',
+    duration: 180,
+    coverUrl: '',
+    audioUrl: '/api/soundcloud/stream/1',
+    source: 'soundcloud',
+    resolvedSource: 'soundcloud',
+  };
+  const unreadyTrackB: Track = {
+    id: 'yt-2',
+    title: 'Трек Б',
+    artist: 'Артист Б',
+    duration: 190,
+    coverUrl: '',
+    audioUrl: '',
+    source: 'youtube',
+    youtubeVideoId: 'dQw4w9WgXcQ',
+  };
+  const readyTrackC: Track = {
+    id: 'sc-3',
+    title: 'Трек В',
+    artist: 'Артист В',
+    duration: 200,
+    coverUrl: '',
+    audioUrl: '/api/soundcloud/stream/3',
+    source: 'soundcloud',
+    resolvedSource: 'soundcloud',
+  };
+
+  const batch = pickUnplayedWaveBatch([unreadyTrackB, readyTrackA, readyTrackC], {
+    excludeIdsOrKeys: new Set(['артист а::трек а']),
+    currentTrackId: 'yt-2',
+    currentArtist: 'Артист А',
+    minDesired: 2,
+  });
+  // Must pick readyTrackC first (unplayed + ready + different artist)
+  assert.equal(batch[0].id, 'sc-3');
+
+  const instant = pickInstantShakeCandidate({
+    queue: [readyTrackA, unreadyTrackB, readyTrackC],
+    queueIndex: 0,
+    activeWaveId: 'my-wave',
+    currentTrack: readyTrackA,
+    dislikedIds: [],
+    historyExcludeKeys: new Set(),
+  });
+  assert.equal(instant?.id, 'sc-3');
+});
+
 
 
 

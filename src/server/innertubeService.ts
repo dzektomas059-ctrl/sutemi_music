@@ -770,7 +770,7 @@ export async function verifyAudioChunkReachable(
     const res = await fetch(url, {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(2600),
+      signal: AbortSignal.timeout(1700),
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const isMediaContent =
@@ -812,7 +812,7 @@ export async function verifyAudioChunkReachable(
           const secondRes = await fetch(url, {
             method: 'GET',
             headers: probeHeaders,
-            signal: AbortSignal.timeout(2000),
+            signal: AbortSignal.timeout(1500),
           });
           await secondRes.body?.cancel().catch(() => undefined);
           if (!secondRes.ok && secondRes.status !== 206) {
@@ -864,7 +864,7 @@ async function resolveWithSingleClient(
         client: cfg.client,
         ...(poToken ? { po_token: poToken } : {}),
       }),
-      3600,
+      2600,
       `InnerTube ${cfg.client}`
     );
 
@@ -1233,17 +1233,28 @@ export async function resolveDirectStreamViaInnertube(
       winner = earlyCheck.res.winner;
     } else {
       const secondaryPromise = raceWave(secondaryWave);
-      const [r1, r2] = await Promise.all([
-        primaryPromise.then((res) => {
-          if (res.winner && !winner) winner = res.winner;
-          return res;
-        }),
-        secondaryPromise.then((res) => {
-          if (res.winner && !winner) winner = res.winner;
-          return res;
-        }),
-      ]);
-      lastReason = r2.lastReason || r1.lastReason;
+      const raceFirstWinner = await new Promise<{ winner: RegisteredStream | null; lastReason: string }>((resolve) => {
+        let pending = 2;
+        let settled = false;
+        let combinedReason = '';
+        const onWave = (res: { winner: RegisteredStream | null; lastReason: string }) => {
+          pending -= 1;
+          if (!settled && res.winner) {
+            settled = true;
+            resolve({ winner: res.winner, lastReason: '' });
+            return;
+          }
+          if (res.lastReason) combinedReason = res.lastReason;
+          if (!settled && pending <= 0) {
+            settled = true;
+            resolve({ winner: null, lastReason: combinedReason });
+          }
+        };
+        void primaryPromise.then(onWave).catch(() => onWave({ winner: null, lastReason: '' }));
+        void secondaryPromise.then(onWave).catch(() => onWave({ winner: null, lastReason: '' }));
+      });
+      winner = raceFirstWinner.winner;
+      lastReason = raceFirstWinner.lastReason;
     }
   }
 

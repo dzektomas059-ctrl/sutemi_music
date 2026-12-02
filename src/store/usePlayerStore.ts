@@ -68,6 +68,7 @@ interface PlayerState {
   waveForTwo: WaveForTwoConfig | null;
   waveShakeNonce: number;
   waveReturnRequestNonce: number;
+  manualSwitchNonce: number;
   rotorSession: RotorSessionState;
   isWaveLoading: boolean;
   isResolvingTrack: boolean;
@@ -190,6 +191,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   waveForTwo: null,
   waveShakeNonce: 0,
   waveReturnRequestNonce: 0,
+  manualSwitchNonce: 0,
   rotorSession: createRotorSessionState(WAVE_PRESETS[0], initialLocal.waveSettings),
   isWaveLoading: false,
   isResolvingTrack: false,
@@ -250,6 +252,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         isPlaying: true,
         currentTime: 0,
         duration: track.duration || 30,
+        manualSwitchNonce: state.manualSwitchNonce + 1,
       });
       return;
     }
@@ -262,6 +265,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         isPlaying: true,
         currentTime: 0,
         duration: track.duration || 30,
+        manualSwitchNonce: state.manualSwitchNonce + 1,
       });
       return;
     }
@@ -275,6 +279,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       isPlaying: true,
       currentTime: 0,
       duration: track.duration || 30,
+      manualSwitchNonce: state.manualSwitchNonce + 1,
     });
   },
 
@@ -470,6 +475,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentTime: 0,
       duration: next.duration || 30,
       isPlaying: true,
+      manualSwitchNonce: isManual ? state.manualSwitchNonce + 1 : state.manualSwitchNonce,
     });
   },
 
@@ -489,6 +495,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentTime: 0,
       duration: prev.duration || 30,
       isPlaying: true,
+      manualSwitchNonce: state.manualSwitchNonce + 1,
     });
   },
 

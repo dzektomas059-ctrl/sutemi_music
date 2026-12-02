@@ -22,7 +22,11 @@ import {
   beginWaveRequest,
   buildWaveExcludeKeys,
   fetchFilteredWaveBatch,
+  getCachedWaveTracks,
   isCurrentWaveRequest,
+  isWaveCacheStale,
+  pickInstantShakeTrack,
+  prewarmWheelWaves,
   replenishWaveQueueIfNeeded,
 } from '../utils/waveLoader';
 import { extractPaletteFromTrack } from '../utils/coverArt';
@@ -62,6 +66,8 @@ export function MyWaveView() {
   const triggerWaveShake = usePlayerStore((s) => s.triggerWaveShake);
   const setWaveLoading = usePlayerStore((s) => s.setWaveLoading);
   const setQueueAndPlay = usePlayerStore((s) => s.setQueueAndPlay);
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const replaceUpcomingQueue = usePlayerStore((s) => s.replaceUpcomingQueue);
   const setFullscreen = usePlayerStore((s) => s.setFullscreen);
   const setWaveSettingsOpen = usePlayerStore((s) => s.setWaveSettingsOpen);
   const setWaveForTwoOpen = usePlayerStore((s) => s.setWaveForTwoOpen);
@@ -179,6 +185,20 @@ export function MyWaveView() {
     };
   }, [dynamicWaveList]);
 
+  // Prewarm dynamic liked-artist and wheel waves quietly after initial render
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const st = usePlayerStore.getState();
+      void prewarmWheelWaves(dynamicWaveList, st.waveSettings, () => cancelled);
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [dynamicWaveList, waveSettings]);
+
   const activeTrack = currentTrack || SEED_TRACKS[0];
 
   // Fetch a concise live Wikipedia summary phrase for the active artist
@@ -225,13 +245,56 @@ export function MyWaveView() {
     }
   };
 
+  const switchWaveWithFastCache = async (wave: WavePreset) => {
+    const state = usePlayerStore.getState();
+    const cached = getCachedWaveTracks(
+      wave,
+      state.waveSettings,
+      state.waveForTwo,
+      state.currentTrack
+    );
+    if (cached.length >= 4) {
+      const { requestId, signal } = beginWaveRequest();
+      setWaveLoading(false);
+      setQueueAndPlay(cached, 0);
+
+      if (isWaveCacheStale(wave, state.waveSettings, state.waveForTwo)) {
+        void fetchFilteredWaveBatch({
+          wave,
+          waveSettings: state.waveSettings,
+          waveForTwo: state.waveForTwo,
+          mode: 'mix',
+          extraExcludeTracks: cached,
+          signal,
+        }).then((fresh) => {
+          const latest = usePlayerStore.getState();
+          if (
+            !isCurrentWaveRequest(requestId) ||
+            signal.aborted ||
+            latest.activeWave.id !== wave.id ||
+            fresh.length === 0
+          ) {
+            return;
+          }
+          const liveFresh = fresh.filter((t) => t.source !== 'seed');
+          if (liveFresh.length > 0) {
+            replaceUpcomingQueue(liveFresh);
+          }
+        });
+      }
+      return;
+    }
+
+    await loadWaveTracks(wave, false);
+  };
+
   const prevReturnNonceRef = useRef(waveReturnRequestNonce);
   useEffect(() => {
     if (prevReturnNonceRef.current !== waveReturnRequestNonce) {
       prevReturnNonceRef.current = waveReturnRequestNonce;
       setActiveWave(WAVE_PRESETS[0]);
       showToast('Возвращаемся в Мою волну');
-      void loadWaveTracks(WAVE_PRESETS[0], false);
+      void switchWaveWithFastCache(WAVE_PRESETS[0]);
     }
   }, [waveReturnRequestNonce]);
 
@@ -247,7 +310,7 @@ export function MyWaveView() {
     }
     setActiveWave(wave);
     showToast(`Запускаем волну «${wave.title}»`);
-    await loadWaveTracks(wave, false);
+    await switchWaveWithFastCache(wave);
   };
 
   const handleShakeWave = async () => {
@@ -255,13 +318,54 @@ export function MyWaveView() {
     triggerWaveShake();
     window.setTimeout(() => setShaking(false), 600);
     showToast('Встряхиваем Мою волну — подбираем свежие треки!');
+
+    const state = usePlayerStore.getState();
+    const instantCandidate = pickInstantShakeTrack(
+      activeWave,
+      state.currentTrack,
+      state.queue,
+      state.queueIndex
+    );
+
+    if (instantCandidate) {
+      const { requestId, signal } = beginWaveRequest();
+      setWaveLoading(false);
+      playTrack(instantCandidate);
+
+      void fetchFilteredWaveBatch({
+        wave: activeWave,
+        waveSettings: state.waveSettings,
+        waveForTwo: state.waveForTwo,
+        mode: 'shake',
+        extraExcludeTracks: [instantCandidate, ...state.queue],
+        signal,
+      }).then((fresh) => {
+        const latest = usePlayerStore.getState();
+        if (
+          !isCurrentWaveRequest(requestId) ||
+          signal.aborted ||
+          latest.activeWave.id !== activeWave.id ||
+          fresh.length === 0
+        ) {
+          return;
+        }
+        const liveFresh = fresh.filter(
+          (t) => t.source !== 'seed' && t.id !== instantCandidate.id
+        );
+        if (liveFresh.length > 0) {
+          replaceUpcomingQueue(liveFresh);
+        }
+      });
+      return;
+    }
+
     await loadWaveTracks(activeWave, true);
   };
 
   const handlePlayButtonClick = () => {
     if (!isPlaying && (!currentTrack || currentTrack.source === 'seed')) {
       showToast('Запускаем Мою волну...');
-      void loadWaveTracks(activeWave, false);
+      void switchWaveWithFastCache(activeWave);
       return;
     }
     togglePlay();
@@ -363,7 +467,11 @@ export function MyWaveView() {
         isWaveLoading={isWaveLoading}
         onSelectWave={(wave) => void handleSelectWave(wave)}
         onShakeWave={() => void handleShakeWave()}
-        onBackToUsual={() => void handleSelectWave(WAVE_PRESETS[0])}
+        onBackToUsual={() => {
+          setActiveWave(WAVE_PRESETS[0]);
+          showToast('Возвращаемся в Мою волну');
+          void switchWaveWithFastCache(WAVE_PRESETS[0]);
+        }}
       />
 
       {/* Mobile & Tablet Horizontal Wave Strip (< lg) */}

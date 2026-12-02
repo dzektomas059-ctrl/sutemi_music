@@ -8,6 +8,7 @@ import { cleanTrackFilename, parseId3v2Tags } from '../utils/audioMetadata';
 import { extractPaletteFromTrack } from '../utils/coverArt';
 import {
   BOUNDED_RANGE_CHUNK_SIZE,
+  artistMatchesTargetLoose,
   computeBoundedUpstreamChunkRange,
   isGoogleVideoUrl,
   isRussianTasteDominant,
@@ -1971,13 +1972,10 @@ function isTrackAlreadyFullReady(t: Track): boolean {
  */
 export async function prebuildFullWaveTracks(
   tracks: Track[],
-  targetFullCount = 6,
+  targetFullCount = 2,
   options?: { preserveOrder?: boolean; targetArtist?: string }
 ): Promise<Track[]> {
   if (tracks.length === 0) return [];
-
-  const diag = getYtDlpDiagnostics();
-  const youtubeUnavailable = !diag.ytdlpInstalled && isYouTubeBotBlocked();
 
   // Step 1: Instantly upgrade any track present in disk audio cache
   const upgraded: Track[] = tracks.map((t) => {
@@ -1997,21 +1995,22 @@ export async function prebuildFullWaveTracks(
   });
 
   const existingFullCount = upgraded.filter(isTrackAlreadyFullReady).length;
-  const desiredReady = Math.min(Math.max(1, targetFullCount), 6);
+  const desiredReady = Math.min(Math.max(1, targetFullCount), 2);
+  const targetKey = options?.targetArtist ? extractPrimaryArtist(options.targetArtist) : '';
 
-  // Step 2: Only run ONE fast parallel batch of up to 5 tracks if fewer than desiredReady are already playable
-  if (existingFullCount < desiredReady && (youtubeUnavailable || !diag.ytdlpInstalled)) {
-    const targetKey = options?.targetArtist ? extractPrimaryArtist(options.targetArtist) : '';
+  // Step 2: Resolve only top 2 unresolved tracks (prioritizing target artist) with a tight 1350ms budget
+  const tasks: Promise<void>[] = [];
+  if (existingFullCount < desiredReady) {
     const unresolvedIndices: number[] = [];
 
     if (targetKey) {
-      for (let i = 0; i < upgraded.length && unresolvedIndices.length < 5; i += 1) {
+      for (let i = 0; i < upgraded.length && unresolvedIndices.length < 2; i += 1) {
         if (!isTrackAlreadyFullReady(upgraded[i]) && extractPrimaryArtist(upgraded[i].artist) === targetKey) {
           unresolvedIndices.push(i);
         }
       }
     }
-    for (let i = 0; i < upgraded.length && unresolvedIndices.length < 5; i += 1) {
+    for (let i = 0; i < upgraded.length && unresolvedIndices.length < 2; i += 1) {
       if (!isTrackAlreadyFullReady(upgraded[i]) && !unresolvedIndices.includes(i)) {
         unresolvedIndices.push(i);
       }
@@ -2019,51 +2018,78 @@ export async function prebuildFullWaveTracks(
 
     if (unresolvedIndices.length > 0) {
       const skipJioSaavn = isRussianTasteDominant(upgraded.slice(0, 8));
-      await withProviderTimeout(
-        Promise.all(
-          unresolvedIndices.map(async (idx) => {
-            const item = upgraded[idx];
-            const [jsHit, scHit] = await Promise.all([
-              skipJioSaavn
-                ? Promise.resolve(null)
-                : withProviderTimeout(findBestJioSaavnMatch(item.artist, item.title, item.duration), 2200),
-              withProviderTimeout(findBestSoundCloudMatch(item.artist, item.title, item.duration), 2400),
-            ]);
-            const chosen =
-              jsHit
-                ? {
-                    resolvedSource: 'jiosaavn' as const,
-                    audioUrl: jsHit.audioUrl,
-                    duration: jsHit.duration > 50 ? jsHit.duration : item.duration,
-                    jiosaavnId: jsHit.jiosaavnId,
-                    coverUrl: item.coverUrl || jsHit.coverUrl || '',
-                  }
-                : scHit && scHit.duration > 50
-                ? {
-                    resolvedSource: 'soundcloud' as const,
-                    audioUrl: scHit.audioUrl,
-                    duration: scHit.duration,
-                    soundcloudId: scHit.soundcloudId,
-                    cacheTrackKey: scHit.cacheTrackKey,
-                    coverUrl: item.coverUrl || scHit.coverUrl || '',
-                  }
-                : null;
+      tasks.push(
+        ...unresolvedIndices.map(async (idx) => {
+          const item = upgraded[idx];
+          const [jsHit, scHit] = await Promise.all([
+            skipJioSaavn
+              ? Promise.resolve(null)
+              : withProviderTimeout(findBestJioSaavnMatch(item.artist, item.title, item.duration), 1200),
+            withProviderTimeout(findBestSoundCloudMatch(item.artist, item.title, item.duration), 1300),
+          ]);
+          const chosen =
+            jsHit
+              ? {
+                  resolvedSource: 'jiosaavn' as const,
+                  audioUrl: jsHit.audioUrl,
+                  duration: jsHit.duration > 50 ? jsHit.duration : item.duration,
+                  jiosaavnId: jsHit.jiosaavnId,
+                  coverUrl: item.coverUrl || jsHit.coverUrl || '',
+                }
+              : scHit && scHit.duration > 50
+              ? {
+                  resolvedSource: 'soundcloud' as const,
+                  audioUrl: scHit.audioUrl,
+                  duration: scHit.duration,
+                  soundcloudId: scHit.soundcloudId,
+                  cacheTrackKey: scHit.cacheTrackKey,
+                  coverUrl: item.coverUrl || scHit.coverUrl || '',
+                }
+              : null;
 
-            if (chosen) {
-              upgraded[idx] = { ...item, ...chosen };
-            }
-          })
-        ),
-        2500
+          if (chosen) {
+            upgraded[idx] = { ...item, ...chosen };
+          }
+        })
       );
     }
+  }
+
+  // Also pre-warm SoundCloud stream URL for the very first ready SoundCloud track in parallel
+  // so <audio> starts immediately instead of waiting on /api/soundcloud/stream/:id
+  const firstReadySc =
+    (targetKey
+      ? upgraded.find(
+          (t) =>
+            isTrackAlreadyFullReady(t) &&
+            artistMatchesTargetLoose(t.artist, options?.targetArtist || '') &&
+            t.source === 'soundcloud' &&
+            t.soundcloudId &&
+            t.audioUrl.startsWith('/api/soundcloud/stream/')
+        )
+      : undefined) ||
+    upgraded.find(
+      (t) =>
+        isTrackAlreadyFullReady(t) &&
+        t.source === 'soundcloud' &&
+        t.soundcloudId &&
+        t.audioUrl.startsWith('/api/soundcloud/stream/')
+    );
+
+  if (firstReadySc?.soundcloudId) {
+    tasks.push(
+      withProviderTimeout(resolveSoundCloudTrackStreamById(firstReadySc.soundcloudId), 950).then(() => undefined)
+    );
+  }
+
+  if (tasks.length > 0) {
+    await withProviderTimeout(Promise.all(tasks), 1350);
   }
 
   if (options?.preserveOrder) {
     return prioritizeReadyWaveTracks(upgraded.slice(0, 35), options?.targetArtist);
   }
 
-  const targetKey = options?.targetArtist ? extractPrimaryArtist(options.targetArtist) : '';
   if (targetKey) {
     const targetTracks = upgraded.filter((t) => extractPrimaryArtist(t.artist) === targetKey);
     const otherTracks = upgraded.filter((t) => extractPrimaryArtist(t.artist) !== targetKey);
@@ -2117,6 +2143,11 @@ export async function prefetchAudioHead(params: {
 
       if (resolved.resolvedSource === 'cache' || resolved.resolvedSource === 'local') {
         return { warmed: true, resolvedSource: resolved.resolvedSource };
+      }
+
+      if (resolved.resolvedSource === 'soundcloud' && resolved.soundcloudId && /^\d{1,20}$/.test(resolved.soundcloudId)) {
+        await withProviderTimeout(resolveSoundCloudTrackStreamById(resolved.soundcloudId), 1500);
+        return { warmed: true, resolvedSource: 'soundcloud' };
       }
 
       if (resolved.audioUrl.startsWith('/api/audio/proxy-stream/')) {

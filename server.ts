@@ -307,68 +307,105 @@ app.get('/api/music/search', async (req, res) => {
   res.json({ tracks, artists, albums, playlists });
 });
 
+const CHARTS_CACHE_TTL_MS = 3 * 60 * 1000;
+let chartsMemoryCache: {
+  chart: ChartEntry[];
+  albums: Album[];
+  playlists: Playlist[];
+  fetchedAt: number;
+} | null = null;
+let chartsInflight: Promise<{
+  chart: ChartEntry[];
+  albums: Album[];
+  playlists: Playlist[];
+}> | null = null;
+
+async function getCachedChartsData(): Promise<{
+  chart: ChartEntry[];
+  albums: Album[];
+  playlists: Playlist[];
+}> {
+  if (chartsMemoryCache && Date.now() - chartsMemoryCache.fetchedAt < CHARTS_CACHE_TTL_MS) {
+    return chartsMemoryCache;
+  }
+  if (chartsInflight) return chartsInflight;
+
+  chartsInflight = (async () => {
+    const [data, ytmChartTracks] = await Promise.all([
+      fetchJson<{
+        tracks?: { data?: (DeezerTrackRaw & { position?: number })[] };
+        albums?: { data?: DeezerAlbumRaw[] };
+        artists?: { data?: DeezerArtistRaw[] };
+        playlists?: { data?: DeezerPlaylistRaw[] };
+      }>('https://api.deezer.com/chart/0?limit=24', 3000),
+      getYouTubeMusicCharts(20).catch(() => [] as Track[]),
+    ]);
+
+    const seenChartKeys = new Set<string>();
+    const chart: ChartEntry[] = [];
+
+    for (const [idx, raw] of (data?.tracks?.data || []).entries()) {
+      const track = normalizeDeezerTrack(raw);
+      const key = normalizeTrackKey(track.artist, track.title);
+      if (!key || seenChartKeys.has(key)) continue;
+      seenChartKeys.add(key);
+      chart.push({
+        position: raw.position || chart.length + 1,
+        delta: idx % 3 === 0 ? 0 : idx % 2 === 0 ? 1 : -1,
+        track,
+      });
+    }
+
+    for (const ytTrack of ytmChartTracks) {
+      if (chart.length >= 25) break;
+      const key = normalizeTrackKey(ytTrack.artist, ytTrack.title);
+      if (!key || seenChartKeys.has(key)) continue;
+      seenChartKeys.add(key);
+      chart.push({
+        position: chart.length + 1,
+        delta: 1,
+        track: ytTrack,
+      });
+    }
+
+    const albums: Album[] = (data?.albums?.data || []).map((al) => ({
+      id: `dz-alb-${al.id}`,
+      title: al.title,
+      artist: al.artist?.name || 'Исполнитель',
+      artistId: al.artist?.id ? `dz-art-${al.artist.id}` : undefined,
+      coverUrl: al.cover_big || al.cover_xl || al.cover_medium || '',
+      releaseDate: al.release_date,
+      year: al.release_date ? Number(al.release_date.slice(0, 4)) : 2026,
+      tracksCount: al.nb_tracks,
+    }));
+
+    const playlists: Playlist[] = (data?.playlists?.data || []).map((pl) => ({
+      id: `dz-pl-${pl.id}`,
+      title: pl.title,
+      description: pl.user?.name ? `Плейлист · ${pl.user.name}` : 'Чарт подборка',
+      coverUrl: pl.picture_big || pl.picture_xl || pl.picture_medium || '',
+      trackIds: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      isSystem: true,
+      likesCount: (pl.nb_tracks || 20) * 340,
+    }));
+
+    const payload = { chart, albums, playlists };
+    if (chart.length > 0) {
+      chartsMemoryCache = { ...payload, fetchedAt: Date.now() };
+    }
+    return payload;
+  })().finally(() => {
+    chartsInflight = null;
+  });
+
+  return chartsInflight;
+}
+
 app.get('/api/music/charts', async (_req, res) => {
-  const [data, ytmChartTracks] = await Promise.all([
-    fetchJson<{
-      tracks?: { data?: (DeezerTrackRaw & { position?: number })[] };
-      albums?: { data?: DeezerAlbumRaw[] };
-      artists?: { data?: DeezerArtistRaw[] };
-      playlists?: { data?: DeezerPlaylistRaw[] };
-    }>('https://api.deezer.com/chart/0?limit=24'),
-    getYouTubeMusicCharts(20).catch(() => [] as Track[]),
-  ]);
-
-  const seenChartKeys = new Set<string>();
-  const chart: ChartEntry[] = [];
-
-  for (const [idx, raw] of (data?.tracks?.data || []).entries()) {
-    const track = normalizeDeezerTrack(raw);
-    const key = normalizeTrackKey(track.artist, track.title);
-    if (!key || seenChartKeys.has(key)) continue;
-    seenChartKeys.add(key);
-    chart.push({
-      position: raw.position || chart.length + 1,
-      delta: idx % 3 === 0 ? 0 : idx % 2 === 0 ? 1 : -1,
-      track,
-    });
-  }
-
-  for (const ytTrack of ytmChartTracks) {
-    if (chart.length >= 25) break;
-    const key = normalizeTrackKey(ytTrack.artist, ytTrack.title);
-    if (!key || seenChartKeys.has(key)) continue;
-    seenChartKeys.add(key);
-    chart.push({
-      position: chart.length + 1,
-      delta: 1,
-      track: ytTrack,
-    });
-  }
-
-  const albums: Album[] = (data?.albums?.data || []).map((al) => ({
-    id: `dz-alb-${al.id}`,
-    title: al.title,
-    artist: al.artist?.name || 'Исполнитель',
-    artistId: al.artist?.id ? `dz-art-${al.artist.id}` : undefined,
-    coverUrl: al.cover_big || al.cover_xl || al.cover_medium || '',
-    releaseDate: al.release_date,
-    year: al.release_date ? Number(al.release_date.slice(0, 4)) : 2026,
-    tracksCount: al.nb_tracks,
-  }));
-
-  const playlists: Playlist[] = (data?.playlists?.data || []).map((pl) => ({
-    id: `dz-pl-${pl.id}`,
-    title: pl.title,
-    description: pl.user?.name ? `Плейлист · ${pl.user.name}` : 'Чарт подборка',
-    coverUrl: pl.picture_big || pl.picture_xl || pl.picture_medium || '',
-    trackIds: [],
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-    isSystem: true,
-    likesCount: (pl.nb_tracks || 20) * 340,
-  }));
-
-  res.json({ chart, albums, playlists });
+  const payload = await getCachedChartsData();
+  res.json({ chart: payload.chart, albums: payload.albums, playlists: payload.playlists });
 });
 
 app.get('/api/music/artist', async (req, res) => {
@@ -578,6 +615,10 @@ app.post('/api/rotor/feedback', (req, res) => {
   }
 });
 
+const WAVE_SERVER_CACHE_TTL_MS = 4 * 60 * 1000;
+const WAVE_SERVER_CACHE_MAX = 32;
+const waveServerCache = new Map<string, { tracks: Track[]; fetchedAt: number }>();
+
 app.get('/api/music/wave', async (req, res) => {
   try {
     const q = String(req.query.q || 'indie pop').trim();
@@ -623,6 +664,36 @@ app.get('/api/music/wave', async (req, res) => {
       0,
       4
     );
+
+    const waveCacheKey = [
+      waveId,
+      artistName.toLowerCase(),
+      language,
+      moodEnergy,
+      diversity,
+      rawSeeds.slice(0, 3).join(',').toLowerCase(),
+    ].join('::');
+
+    if (mode !== 'shake' && boostArtists.length === 0) {
+      const cachedWave = waveServerCache.get(waveCacheKey);
+      if (cachedWave && Date.now() - cachedWave.fetchedAt < WAVE_SERVER_CACHE_TTL_MS) {
+        const remainingCached = cachedWave.tracks.filter((t) => {
+          const k = normalizeTrackKey(t.artist, t.title);
+          if (excludeSet.has(t.id.toLowerCase()) || (k && excludeSet.has(k))) return false;
+          const p = extractPrimaryArtist(t.artist);
+          if (p && excludedArtistSet.has(p)) return false;
+          return true;
+        });
+        if (remainingCached.length >= 10) {
+          const orderedCached = prioritizeReadyWaveTracks(
+            remainingCached,
+            artistName || undefined
+          );
+          res.json({ tracks: orderedCached });
+          return;
+        }
+      }
+    }
 
     const isArtistWave = Boolean(artistName);
     const presetAnchors = pickPresetAnchorArtists(waveId, language, 4);
@@ -671,28 +742,28 @@ app.get('/api/music/wave', async (req, res) => {
       const [dzArtistRes, ytmHits, ytmRadio, scSelf, jsSelf] = await Promise.all([
         fetchJson<{ data?: DeezerArtistRaw[] }>(
           `https://api.deezer.com/search/artist?q=${encodeURIComponent(cleanName)}&limit=1`,
-          3000
+          1600
         ),
         withWaveTimeout(
           searchYouTubeMusicCatalog(cleanName, isArtistWave ? 10 : 6),
-          3200,
+          1600,
           [] as Track[]
         ),
         withWaveTimeout(
-          getYouTubeMusicRadioTracks(cleanName, isArtistWave ? 14 : 8),
-          3200,
+          getYouTubeMusicRadioTracks(cleanName, isArtistWave ? 12 : 8),
+          1700,
           [] as Track[]
         ),
         withWaveTimeout(
           searchSoundCloudTracksByArtist(cleanName, isArtistWave ? 10 : 6),
-          3000,
+          1600,
           [] as Track[]
         ),
         russianDominant
           ? Promise.resolve([] as Track[])
           : withWaveTimeout(
               searchJioSaavnTracksByArtist(cleanName, isArtistWave ? 10 : 5),
-              2800,
+              1500,
               [] as Track[]
             ),
       ]);
@@ -712,7 +783,7 @@ app.get('/api/music/wave', async (req, res) => {
         scSelf[0]?.title || cleanName
           ? withWaveTimeout(
               getSoundCloudRelatedTracks(cleanName, scSelf[0]?.title || '', 8),
-              2400,
+              1200,
               [] as Track[]
             )
           : Promise.resolve([] as Track[]);
@@ -726,11 +797,11 @@ app.get('/api/music/wave', async (req, res) => {
         scRelatedPromise,
         fetchJson<{ data?: DeezerTrackRaw[] }>(
           `https://api.deezer.com/artist/${dzId}/top?limit=12`,
-          2800
+          1500
         ),
         fetchJson<{ data?: DeezerArtistRaw[] }>(
           `https://api.deezer.com/artist/${dzId}/related?limit=6`,
-          2800
+          1500
         ),
       ]);
       relatedBucket.push(...scRelated);
@@ -743,15 +814,15 @@ app.get('/api/music/wave', async (req, res) => {
             const [relTop, relYtm, relSc] = await Promise.all([
               fetchJson<{ data?: DeezerTrackRaw[] }>(
                 `https://api.deezer.com/artist/${rel.id}/top?limit=6`,
-                1800
+                1100
               ),
-              withWaveTimeout(searchYouTubeMusicCatalog(rel.name, 5), 1800, [] as Track[]),
-              withWaveTimeout(searchSoundCloudTracksByArtist(rel.name, 5), 1800, [] as Track[]),
+              withWaveTimeout(searchYouTubeMusicCatalog(rel.name, 5), 1100, [] as Track[]),
+              withWaveTimeout(searchSoundCloudTracksByArtist(rel.name, 5), 1100, [] as Track[]),
             ]);
             return [...relYtm, ...relSc, ...(relTop?.data || []).map(normalizeDeezerTrack)];
           })
         ),
-        2000,
+        1150,
         [] as Track[][]
       );
       for (const relItems of relBatches) {
@@ -765,15 +836,15 @@ app.get('/api/music/wave', async (req, res) => {
       const [dz, ytm, sc, js, aud] = await Promise.all([
         fetchJson<{ data?: DeezerTrackRaw[] }>(
           `https://api.deezer.com/search/track?q=${encoded}&limit=24`,
-          2500
+          1500
         ),
-        withWaveTimeout(searchYouTubeMusicCatalog(term, 12), 2600, [] as Track[]),
-        withWaveTimeout(searchSoundCloudTracks(term, 10), 2500, [] as Track[]),
+        withWaveTimeout(searchYouTubeMusicCatalog(term, 12), 1600, [] as Track[]),
+        withWaveTimeout(searchSoundCloudTracks(term, 10), 1600, [] as Track[]),
         russianDominant
           ? Promise.resolve([] as Track[])
-          : withWaveTimeout(searchJioSaavnTracks(term, 8), 2200, [] as Track[]),
+          : withWaveTimeout(searchJioSaavnTracks(term, 8), 1400, [] as Track[]),
         allowAudius
-          ? withWaveTimeout(searchAudiusTracks(term, 6), 2200, [] as Track[])
+          ? withWaveTimeout(searchAudiusTracks(term, 6), 1400, [] as Track[])
           : Promise.resolve([] as Track[]),
       ]);
 
@@ -826,14 +897,8 @@ app.get('/api/music/wave', async (req, res) => {
 
     const chartPromise = isArtistWave
       ? Promise.resolve([] as Track[])
-      : Promise.all([
-          withWaveTimeout(getYouTubeMusicCharts(16), 2500, [] as Track[]),
-          fetchJson<{ data?: DeezerTrackRaw[] }>(
-            'https://api.deezer.com/chart/0/tracks?limit=35',
-            2500
-          ).then((d) => (d?.data || []).map(normalizeDeezerTrack)),
-        ]).then(([ytmCharts, dzCharts]) =>
-          shuffleArray([...ytmCharts, ...dzCharts]).filter((t) => !isGenericStockTrack(t))
+      : getCachedChartsData().then((c) =>
+          shuffleArray(c.chart.map((entry) => entry.track)).filter((t) => !isGenericStockTrack(t))
         );
 
     const [, , chartTracks] = await Promise.all([
@@ -846,7 +911,7 @@ app.get('/api/music/wave', async (req, res) => {
             )
           )
         ),
-        3400,
+        1950,
         [] as void[]
       ),
       searchQueries.length > 0
@@ -856,23 +921,23 @@ app.get('/api/music/wave', async (req, res) => {
                 fetchSearchBranch(term, idx === 0 ? relatedBucket : freshBucket)
               )
             ),
-            2800,
+            1650,
             [] as void[]
           )
         : Promise.resolve([] as void[]),
-      withWaveTimeout(chartPromise, 2600, [] as Track[]),
+      withWaveTimeout(chartPromise, 1500, [] as Track[]),
     ]);
 
     if (!isArtistWave) {
       freshBucket.push(...chartTracks);
     }
 
-    if (isArtistWave && favoriteBucket.length + relatedBucket.length < 8) {
-      await withWaveTimeout(fetchSearchBranch(artistName, relatedBucket), 2200, undefined);
-    } else if (!isArtistWave && favoriteBucket.length + relatedBucket.length < 16) {
+    if (isArtistWave && favoriteBucket.length + relatedBucket.length < 6) {
+      await withWaveTimeout(fetchSearchBranch(artistName, relatedBucket), 1200, undefined);
+    } else if (!isArtistWave && favoriteBucket.length + relatedBucket.length < 10) {
       const extraQuery =
         moodHintQuery || (russianDominant ? 'русские хиты 2025' : 'top global hits 2025');
-      await withWaveTimeout(fetchSearchBranch(extraQuery, freshBucket), 2400, undefined);
+      await withWaveTimeout(fetchSearchBranch(extraQuery, freshBucket), 1200, undefined);
     }
 
     const filterExcludedArtists = (items: Track[]): Track[] => {
@@ -912,7 +977,7 @@ app.get('/api/music/wave', async (req, res) => {
     );
     const cleanedMix = nonNoise.length >= 8 ? nonNoise : mixedRaw;
 
-    const prebuilt = await prebuildFullWaveTracks(cleanedMix, 6, {
+    const prebuilt = await prebuildFullWaveTracks(cleanedMix, 2, {
       preserveOrder: !isArtistWave,
       targetArtist: isArtistWave ? artistName : undefined,
     });
@@ -922,6 +987,14 @@ app.get('/api/music/wave', async (req, res) => {
       interleaved,
       isArtistWave ? artistName : undefined
     );
+
+    if (mode !== 'shake' && ordered.length >= 10) {
+      if (waveServerCache.size >= WAVE_SERVER_CACHE_MAX) {
+        const oldestKey = waveServerCache.keys().next().value;
+        if (oldestKey) waveServerCache.delete(oldestKey);
+      }
+      waveServerCache.set(waveCacheKey, { tracks: ordered, fetchedAt: Date.now() });
+    }
 
     res.json({ tracks: ordered });
   } catch (err) {

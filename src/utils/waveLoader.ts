@@ -22,6 +22,14 @@ import {
   getRotorWaveParams,
   shouldTriggerRotorRebatch,
 } from './rotorEngine';
+import {
+  WavePoolCache,
+  buildWaveCacheKey,
+  pickInstantShakeCandidate,
+  pickUnplayedWaveBatch,
+} from './waveCache';
+
+const wavePoolCache = new WavePoolCache({ ttlMs: 10 * 60 * 1000, maxEntries: 24 });
 
 export function buildWaveExcludeKeys(
   queue: readonly Track[],
@@ -75,6 +83,62 @@ export function getCurrentWaveRequestId(): number {
 
 export function isCurrentWaveRequest(requestId: number): boolean {
   return requestId === waveRequestSeq;
+}
+
+export function getCachedWaveTracks(
+  wave: WavePreset,
+  waveSettings: WaveSettings,
+  waveForTwo?: WaveForTwoConfig | null,
+  currentTrack?: Track | null
+): Track[] {
+  const key = buildWaveCacheKey(wave, waveSettings, waveForTwo);
+  const entry = wavePoolCache.get(key);
+  if (!entry || entry.tracks.length === 0) return [];
+
+  const lib = useLibraryStore.getState();
+  const rotorSession = usePlayerStore.getState().rotorSession;
+  const { excludeSet } = buildWaveExcludeKeys([], lib.history, currentTrack ? [currentTrack] : []);
+  for (const dislikedKey of rotorSession.dislikedTrackKeys) {
+    excludeSet.add(dislikedKey);
+  }
+
+  return pickUnplayedWaveBatch(entry.tracks, {
+    excludeIdsOrKeys: excludeSet,
+    dislikedIds: lib.dislikedIds,
+    currentTrackId: currentTrack?.id,
+    currentArtist: currentTrack?.artist,
+    targetArtistName: wave.artistName,
+    minDesired: 6,
+  });
+}
+
+export function isWaveCacheStale(
+  wave: WavePreset,
+  waveSettings: WaveSettings,
+  waveForTwo?: WaveForTwoConfig | null,
+  staleMs = 90_000
+): boolean {
+  const key = buildWaveCacheKey(wave, waveSettings, waveForTwo);
+  return wavePoolCache.isStale(key, staleMs);
+}
+
+export function pickInstantShakeTrack(
+  wave: WavePreset,
+  currentTrack: Track | null,
+  queue: readonly Track[],
+  queueIndex: number
+): Track | null {
+  const lib = useLibraryStore.getState();
+  const { excludeSet } = buildWaveExcludeKeys([], lib.history);
+  return pickInstantShakeCandidate({
+    queue,
+    queueIndex,
+    poolEntries: wavePoolCache.getEntriesSnapshot(),
+    activeWaveId: wave.id,
+    currentTrack,
+    dislikedIds: lib.dislikedIds,
+    historyExcludeKeys: excludeSet,
+  });
 }
 
 export async function fetchFilteredWaveBatch(params: {
@@ -191,7 +255,57 @@ export async function fetchFilteredWaveBatch(params: {
     rotorAdapted.length > 0 ? rotorAdapted : filtered,
     wave.artistName
   );
+
+  // Cache live tracks by wave + settings so switching back or selecting wheel items is instant
+  const liveForCache = prioritized.filter((t) => t.source !== 'seed');
+  if (liveForCache.length > 0) {
+    const cacheKey = buildWaveCacheKey(wave, waveSettings, waveForTwo);
+    wavePoolCache.set(cacheKey, wave.id, liveForCache);
+  }
+
   return prioritized.length > 0 ? prioritized : SEED_TRACKS;
+}
+
+let inFlightPrewarm = false;
+
+export async function prewarmWheelWaves(
+  waves: readonly WavePreset[],
+  waveSettings: WaveSettings,
+  isCancelled?: () => boolean
+): Promise<void> {
+  if (inFlightPrewarm) return;
+  const targets = waves
+    .filter((w) => !w.isSpecial && !w.isDuo)
+    .slice(0, 7);
+  if (targets.length === 0) return;
+
+  inFlightPrewarm = true;
+  try {
+    for (let i = 0; i < targets.length; i += 2) {
+      if (isCancelled?.()) return;
+      const chunk = targets.slice(i, i + 2).filter((wave) => {
+        const key = buildWaveCacheKey(wave, waveSettings, null);
+        return !wavePoolCache.hasFresh(key);
+      });
+      if (chunk.length > 0) {
+        await Promise.all(
+          chunk.map((wave) =>
+            fetchFilteredWaveBatch({
+              wave,
+              waveSettings,
+              waveForTwo: null,
+              mode: 'mix',
+            }).catch(() => [])
+          )
+        );
+      }
+      if (i + 2 < targets.length && !isCancelled?.()) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+  } finally {
+    inFlightPrewarm = false;
+  }
 }
 
 let inFlightReplenish: Promise<void> | null = null;
