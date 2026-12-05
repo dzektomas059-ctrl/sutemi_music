@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X, Play, ExternalLink, Sparkles, Mic2 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
+import { isElectronDesktop } from '../utils/desktopWindow';
 import { fetchArtistApi, fetchArtistBioApi, fetchLyricsApi } from '../api/musicClient';
 import type { Artist, ArtistBio, LyricsResult } from '../types/music';
 import { MediaArtwork } from './MediaArtwork';
@@ -39,12 +40,14 @@ export function ArtistBioDrawer() {
 
   if (!isOpen || !currentTrack) return null;
 
+  const isDesktopApp = isElectronDesktop();
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={`Информация об артисте ${currentTrack.artist}`}
-      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-sm"
+      className={`fixed ${isDesktopApp ? 'top-9' : 'top-0'} left-0 right-0 bottom-0 z-50 flex justify-end bg-black/65 backdrop-blur-sm`}
       onClick={() => setOpen(false)}
     >
       <div

@@ -75,11 +75,15 @@ export function transliterateToLatin(input: string): string {
   return out.replace(/['’`]/g, '');
 }
 
+const EDITION_COMPARE_PAREN_REGEX =
+  /\((?:(?:feat|ft|featuring)\.?\s*[^)]*|from\s+["“][^)]*|original\s+motion\s+picture[^)]*|music\s+from[^)]*|soundtrack[^)]*|remaster(?:ed)?[^)]*|\d{4}\s+remaster[^)]*|edited\s+version[^)]*|deluxe[^)]*|super\s+deluxe[^)]*|bonus\s+track[^)]*|radio\s+edit[^)]*|single\s+version[^)]*|album\s+version[^)]*|explicit|official[^)]*|clean|mono|stereo)\)/gi;
+
 function cleanCompareText(str: string): string {
   return str
     .toLowerCase()
-    .replace(/\((feat\.?|ft\.?|featuring)[^)]*\)/gi, '')
+    .replace(EDITION_COMPARE_PAREN_REGEX, '')
     .replace(/\[[^\]]*\]/g, '')
+    .replace(/\s+[-–—]\s+(?:\d{4}\s+)?(?:remaster(?:ed)?|edited\s+version|radio\s+edit|bonus\s+track).*$/i, '')
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -97,8 +101,9 @@ export function cleanSoundCloudArtist(artist: string): string {
 
 export function cleanSoundCloudTitle(title: string): string {
   return title
-    .replace(/\((?:feat\.?|ft\.?|featuring)[^)]*\)/gi, '')
+    .replace(EDITION_COMPARE_PAREN_REGEX, '')
     .replace(/\[[^\]]*\]/g, '')
+    .replace(/\s+[-–—]\s+(?:\d{4}\s+)?(?:remaster(?:ed)?|edited\s+version|radio\s+edit|bonus\s+track).*$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -478,9 +483,9 @@ export function scoreSoundCloudCandidate(input: SoundCloudCandidateInput): numbe
   // If duration > 55s, zero stop-words, and both artist & title appear in candidateTitle (case/punct/translit-insensitive),
   // score high even when uploader username is an arbitrary reuploader alias (e.g. "Круэлла - Маленькие сисечки").
   const cleanTargetArtist = cleanCompareText(targetArtist.split(',')[0].split('&')[0]);
-  const cleanTargetTitle = cleanCompareText(targetTitle);
-  const cleanCandTitle = cleanCompareText(candidateTitle);
-  const targetCombined = `${targetArtist} ${targetTitle}`.toLowerCase();
+  const cleanTargetTitle = cleanCompareText(cleanSoundCloudTitle(targetTitle));
+  const cleanCandTitle = cleanCompareText(cleanSoundCloudTitle(candidateTitle));
+  const targetCombined = `${targetArtist} ${cleanTargetTitle}`.toLowerCase();
   const hasStopWords = hasNonStudioStopWords(candidateTitle, targetCombined);
 
   if (
@@ -717,6 +722,24 @@ export function isGenericStockTrack(track: {
   if (GENERIC_STOCK_PATTERN.test(combined)) return true;
   if (/\b(relaxation|meditation|healing\s+frequencies)\b/i.test(combined)) return true;
   return false;
+}
+
+const PRESET_VOCAL_NOISE_PATTERN =
+  /(\btype\s+beat\b|\bfree\s+beat\b|\bfree\s+for\s+profit\b|\bprod\.?\s+by\b|\binstrumental\b|\bkaraoke\b|\bacapella\b|\ba\s*cappella\b|\bbacking\s+track\b|\bslowed\b|\bsped\s*up\b|\bnightcore\b|\b8d\s+audio\b|\bmashup\b|\bmegamix\b|\bwarm[\s-]?up\b|\bминус\b|\bминусовка\b|\bкараоке\b|\bбиты?\b\s*(для\s*рэпа|бесплатно))/i;
+
+export function isPresetNoisyTrack(
+  track: { artist: string; title: string; album?: string; duration?: number },
+  waveId: string
+): boolean {
+  if (isGenericStockTrack(track)) return true;
+  // Instrumental/phonk waves legitimately include phonk edits or instrumentals
+  if (waveId === 'wave-focus' || waveId === 'wave-phonk') {
+    return /\b(karaoke|минус|минусовка|type\s+beat|free\s+beat)\b/i.test(
+      `${track.artist} ${track.title}`
+    );
+  }
+  const combined = `${track.artist} ${track.title} ${track.album || ''}`;
+  return PRESET_VOCAL_NOISE_PATTERN.test(combined);
 }
 
 export function isRussianTasteDominant(
@@ -1314,3 +1337,330 @@ export async function pickFastPlaybackWinner<T extends { audioUrl: string }>(opt
   const audRes = await audiusPromise.catch(() => null);
   return audRes && audRes.audioUrl ? audRes : null;
 }
+
+export function computePointerSeekTarget(
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  effectiveDurationSec: number
+): { pct: number; seconds: number } {
+  const safeWidth = Number.isFinite(rectWidth) && rectWidth > 0 ? rectWidth : 1;
+  const ratio = Math.min(1, Math.max(0, (clientX - rectLeft) / safeWidth));
+  const safeDur =
+    Number.isFinite(effectiveDurationSec) && effectiveDurationSec > 0 ? effectiveDurationSec : 0;
+  return {
+    pct: ratio * 100,
+    seconds: Number((ratio * safeDur).toFixed(2)),
+  };
+}
+
+export function computePlainLyricSeekSeconds(
+  lineIndex: number,
+  totalLines: number,
+  effectiveDurationSec: number
+): number {
+  if (!Number.isFinite(effectiveDurationSec) || effectiveDurationSec <= 0 || totalLines <= 1) {
+    return 0;
+  }
+  const safeIdx = Math.min(Math.max(0, lineIndex), totalLines - 1);
+  const ratio = safeIdx / totalLines;
+  return Math.max(0, Math.min(effectiveDurationSec - 1, Math.round(ratio * effectiveDurationSec)));
+}
+
+export function resolveProxyHttpStatus(
+  upstreamStatus: number,
+  hasContentRangeHeader: boolean
+): 200 | 206 {
+  return upstreamStatus === 206 && hasContentRangeHeader ? 206 : 200;
+}
+
+export function buildOffsetStreamUrl(baseUrl: string, startSec: number): string {
+  const cleanSec = Math.max(0, Math.floor(startSec));
+  const [withoutQuery] = baseUrl.split('?');
+  if (cleanSec <= 0) return withoutQuery;
+  return `${withoutQuery}?start=${cleanSec}`;
+}
+
+export function buildCoverProxyUrl(src?: string, fallbackQuery?: string): string {
+  const trimmed = (src || '').trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:')
+  ) {
+    return trimmed;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    const cleanFallback = (fallbackQuery || '').replace(/\s+/g, ' ').trim();
+    return cleanFallback
+      ? `/api/cover-proxy?url=${encodeURIComponent(trimmed)}&q=${encodeURIComponent(cleanFallback)}`
+      : `/api/cover-proxy?url=${encodeURIComponent(trimmed)}`;
+  }
+  return trimmed;
+}
+
+export function buildTrimmedSearchFallbackQuery(query: string): string | null {
+  const tokens = query.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  if (tokens.length < 3) return null;
+  const trimmed = tokens.slice(0, -1).join(' ');
+  return trimmed.length >= 2 ? trimmed : null;
+}
+
+export interface SearchDerivedArtist {
+  id: string;
+  name: string;
+  pictureUrl: string;
+}
+
+export interface SearchDerivedAlbum {
+  id: string;
+  title: string;
+  artist: string;
+  artistId?: string;
+  coverUrl: string;
+  year?: number;
+}
+
+export function deriveSearchEntitiesFromTracks<
+  TTrack extends {
+    artist: string;
+    artistId?: string;
+    title: string;
+    album?: string;
+    albumId?: string;
+    coverUrl?: string;
+    year?: number;
+  },
+>(
+  tracks: readonly TTrack[],
+  existingArtists: readonly SearchDerivedArtist[],
+  existingAlbums: readonly SearchDerivedAlbum[],
+  query: string
+): { artists: SearchDerivedArtist[]; albums: SearchDerivedAlbum[] } {
+  const queryNorm = transliterateToLatin(cleanCompareText(query));
+  const queryTokens = queryNorm.split(' ').filter((t) => t.length >= 2);
+
+  const artistsOut: SearchDerivedArtist[] = [...existingArtists];
+  const seenArtists = new Set(
+    artistsOut.map((a) => extractPrimaryArtist(a.name) || cleanCompareText(a.name)).filter(Boolean)
+  );
+
+  if (artistsOut.length < 6) {
+    const artistStats = new Map<
+      string,
+      { name: string; id?: string; coverUrl?: string; score: number; count: number }
+    >();
+
+    for (const track of tracks) {
+      const parts = track.artist
+        .split(/,|&|\s+(?:feat\.?|ft\.?|featuring|x|×)\s+/i)
+        .map((p) => p.trim())
+        .filter((p) => p.length >= 2);
+      const candidates = parts.length > 0 ? parts : [track.artist.trim()];
+
+      for (const rawName of candidates) {
+        const key = extractPrimaryArtist(rawName) || cleanCompareText(rawName);
+        if (!key || seenArtists.has(key)) continue;
+        const nameLat = transliterateToLatin(cleanCompareText(rawName));
+        let tokenHits = 0;
+        for (const tok of queryTokens) {
+          if (nameLat.includes(tok) || key.includes(tok)) tokenHits += 1;
+        }
+        const cover =
+          track.coverUrl && !track.coverUrl.startsWith('data:image/svg') ? track.coverUrl : '';
+        const prev = artistStats.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (!prev.coverUrl && cover) prev.coverUrl = cover;
+          prev.score = Math.max(prev.score, tokenHits * 10);
+        } else {
+          artistStats.set(key, {
+            name: rawName,
+            id: parts.length <= 1 ? track.artistId : undefined,
+            coverUrl: cover,
+            score: tokenHits * 10,
+            count: 1,
+          });
+        }
+      }
+    }
+
+    const sortedArtists = Array.from(artistStats.entries())
+      .sort((a, b) => b[1].score + Math.min(b[1].count, 5) - (a[1].score + Math.min(a[1].count, 5)));
+
+    for (const [key, item] of sortedArtists) {
+      if (artistsOut.length >= 8) break;
+      if (seenArtists.has(key)) continue;
+      seenArtists.add(key);
+      artistsOut.push({
+        id: item.id || `art-${encodeURIComponent(item.name)}`,
+        name: item.name,
+        pictureUrl: item.coverUrl || '',
+      });
+    }
+  }
+
+  const albumsOut: SearchDerivedAlbum[] = [...existingAlbums];
+  const seenAlbums = new Set(
+    albumsOut.map((al) => `${extractPrimaryArtist(al.artist)}::${cleanCompareText(al.title)}`)
+  );
+
+  if (albumsOut.length < 6) {
+    for (const track of tracks) {
+      if (albumsOut.length >= 10) break;
+      const albumTitle = (track.album || '').trim();
+      if (!albumTitle) continue;
+      const albKey = `${extractPrimaryArtist(track.artist)}::${cleanCompareText(albumTitle)}`;
+      if (seenAlbums.has(albKey)) continue;
+      seenAlbums.add(albKey);
+      const cover =
+        track.coverUrl && !track.coverUrl.startsWith('data:image/svg') ? track.coverUrl : '';
+      albumsOut.push({
+        id: track.albumId || `alb-${encodeURIComponent(`${track.artist}-${albumTitle}`)}`,
+        title: albumTitle,
+        artist: track.artist,
+        artistId: track.artistId,
+        coverUrl: cover,
+        year: track.year,
+      });
+    }
+  }
+
+  return { artists: artistsOut, albums: albumsOut };
+}
+
+export function shouldResolveFallbackImmediately(settled: {
+  hifi: boolean;
+  yandex: boolean;
+  youtube: boolean;
+}): boolean {
+  return Boolean(settled.hifi && settled.yandex && settled.youtube);
+}
+
+export interface ParsedHlsMediaPlaylist {
+  mapUri: string;
+  segmentUrls: string[];
+  kind: 'fmp4' | 'ts' | 'mp3' | 'empty';
+}
+
+export function parseHlsMediaPlaylist(
+  playlistText: string,
+  baseUrl: string
+): ParsedHlsMediaPlaylist {
+  const lines = playlistText.split(/\r?\n/);
+  let mapUri = '';
+  const segmentUrls: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const m = /URI="([^"]+)"/.exec(line);
+      if (m?.[1]) {
+        try {
+          mapUri = new URL(m[1], baseUrl).href;
+        } catch {
+          mapUri = '';
+        }
+      }
+    } else if (!line.startsWith('#')) {
+      try {
+        segmentUrls.push(new URL(line, baseUrl).href);
+      } catch {
+        // skip malformed segment URI
+      }
+    }
+  }
+
+  if (segmentUrls.length === 0) {
+    return { mapUri, segmentUrls, kind: 'empty' };
+  }
+
+  const isFmp4 =
+    Boolean(mapUri) ||
+    segmentUrls.some((u) => /\.(?:m4s|mp4|m4a)(?:$|\?)/i.test(u));
+  if (isFmp4) {
+    return { mapUri, segmentUrls, kind: 'fmp4' };
+  }
+
+  const isTs = segmentUrls.some((u) => /\.ts(?:$|\?)/i.test(u));
+  if (isTs) {
+    return { mapUri, segmentUrls, kind: 'ts' };
+  }
+
+  return { mapUri, segmentUrls, kind: 'mp3' };
+}
+
+export interface ItunesCoverCandidateInput {
+  trackName?: string;
+  collectionName?: string;
+  artistName?: string;
+  artworkUrl100?: string;
+}
+
+export function pickBestItunesCoverCandidate(
+  targetQuery: string,
+  items: readonly ItunesCoverCandidateInput[]
+): string {
+  const cleanQuery = cleanCompareText(targetQuery);
+  if (!cleanQuery || items.length === 0) return '';
+
+  const rawTokens = Array.from(new Set(cleanQuery.split(' ').filter(Boolean)));
+  const significantTokens = rawTokens.filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  const queryTokens = significantTokens.length > 0 ? significantTokens : rawTokens;
+  if (queryTokens.length === 0) return '';
+
+  let bestUrl = '';
+  let bestScore = 0;
+
+  for (const item of items) {
+    if (!item.artworkUrl100) continue;
+    const candArtist = cleanCompareText(item.artistName || '');
+    const candTrack = cleanCompareText(item.trackName || '');
+    const candAlbum = cleanCompareText(item.collectionName || '');
+    const candCombined = `${candArtist} ${candTrack} ${candAlbum}`.trim();
+    if (!candCombined) continue;
+
+    const candLat = transliterateToLatin(candCombined);
+    const artistLat = transliterateToLatin(candArtist);
+
+    let hits = 0;
+    let artistHits = 0;
+    for (const tok of queryTokens) {
+      const tokLat = transliterateToLatin(tok);
+      const hitCombined =
+        candCombined.includes(tok) || (tokLat.length > 0 && candLat.includes(tokLat));
+      if (hitCombined) {
+        hits += 1;
+        if (
+          candArtist &&
+          (candArtist.includes(tok) || (tokLat.length > 0 && artistLat.includes(tokLat)))
+        ) {
+          artistHits += 1;
+        }
+      }
+    }
+
+    const ratio = hits / queryTokens.length;
+    if (queryTokens.length === 1) {
+      if (hits < 1) continue;
+    } else if (queryTokens.length === 2) {
+      // Both tokens must match (prevents unrelated artist with same song title like "Дежавю")
+      if (hits < 2) continue;
+    } else {
+      if (ratio < 0.6 || (candArtist && artistHits === 0)) continue;
+    }
+
+    const score = ratio * 100 + artistHits * 25 + (candTrack ? 5 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = item.artworkUrl100.replace('100x100bb', '600x600bb');
+    }
+  }
+
+  return bestUrl;
+}
+
+
+

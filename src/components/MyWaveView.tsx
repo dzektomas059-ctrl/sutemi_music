@@ -17,20 +17,22 @@ import { useLibraryStore } from '../store/useLibraryStore';
 import { fetchArtistApi, fetchArtistBioApi, fetchWaveTracksApi } from '../api/musicClient';
 import { audioEngine } from '../audio/AudioEngine';
 import { describeWaveSettings, formatDuration } from '../utils/formatters';
-import { cleanSoundCloudArtist, filterWaveBatch } from '../utils/playbackMath';
+import {
+  cleanSoundCloudArtist,
+  computePointerSeekTarget,
+  filterWaveBatch,
+} from '../utils/playbackMath';
 import {
   beginWaveRequest,
   buildWaveExcludeKeys,
   fetchFilteredWaveBatch,
-  getCachedWaveTracks,
   isCurrentWaveRequest,
-  isWaveCacheStale,
-  pickInstantShakeTrack,
-  prewarmWheelWaves,
+  prefetchWavePreset,
   replenishWaveQueueIfNeeded,
 } from '../utils/waveLoader';
 import { extractPaletteFromTrack } from '../utils/coverArt';
 import { shouldUseLightHeroText } from '../utils/coverColor';
+import { resolveWavePresetForShake } from '../utils/wheelMath';
 import type { WavePreset } from '../types/music';
 import { VibeWidgetAnimation } from './VibeWidgetAnimation';
 import { WheelDesktop } from './WheelDesktop';
@@ -66,8 +68,6 @@ export function MyWaveView() {
   const triggerWaveShake = usePlayerStore((s) => s.triggerWaveShake);
   const setWaveLoading = usePlayerStore((s) => s.setWaveLoading);
   const setQueueAndPlay = usePlayerStore((s) => s.setQueueAndPlay);
-  const playTrack = usePlayerStore((s) => s.playTrack);
-  const replaceUpcomingQueue = usePlayerStore((s) => s.replaceUpcomingQueue);
   const setFullscreen = usePlayerStore((s) => s.setFullscreen);
   const setWaveSettingsOpen = usePlayerStore((s) => s.setWaveSettingsOpen);
   const setWaveForTwoOpen = usePlayerStore((s) => s.setWaveForTwoOpen);
@@ -89,12 +89,15 @@ export function MyWaveView() {
   const [liveArtistLine, setLiveArtistLine] = useState<string>('');
   const [hoverTime, setHoverTime] = useState<{ pct: number; seconds: number } | null>(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubSeconds, setScrubSeconds] = useState<number | null>(null);
 
   const [artistAvatarsByKey, setArtistAvatarsByKey] = useState<Record<string, string>>({});
 
   const volumeAnchorRef = useRef<HTMLDivElement>(null);
   const volumeTrackRef = useRef<HTMLDivElement>(null);
+  const seekCapsuleRef = useRef<HTMLDivElement>(null);
   const isDraggingVolumeRef = useRef(false);
+  const isDraggingSeekRef = useRef(false);
   const fetchedAvatarKeysRef = useRef<Set<string>>(new Set());
 
   // Close vertical volume capsule on outside click
@@ -161,7 +164,10 @@ export function MyWaveView() {
       (w) =>
         w.iconType === 'artist' &&
         w.artistName &&
-        (!w.avatarUrl || w.avatarUrl.startsWith('data:image/svg'))
+        (!w.avatarUrl ||
+          w.avatarUrl.startsWith('data:image/svg') ||
+          w.avatarUrl.includes('googleusercontent.com') ||
+          w.avatarUrl.includes('ggpht.com'))
     );
     if (candidates.length === 0) return;
 
@@ -185,19 +191,28 @@ export function MyWaveView() {
     };
   }, [dynamicWaveList]);
 
-  // Prewarm dynamic liked-artist and wheel waves quietly after initial render
+  // Silently warm top visible genre presets after initial render so clicks like "Йо, рэп" are instant
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      const st = usePlayerStore.getState();
-      void prewarmWheelWaves(dynamicWaveList, st.waveSettings, () => cancelled);
-    }, 1500);
+    const coreIds = ['wave-rap', 'wave-rock', 'wave-indie', 'wave-blues'];
+    const timers: number[] = [];
+
+    coreIds.forEach((id, idx) => {
+      const preset = WAVE_PRESETS.find((w) => w.id === id);
+      if (!preset) return;
+      const timer = window.setTimeout(() => {
+        if (!cancelled) {
+          void prefetchWavePreset(preset);
+        }
+      }, 1500 + idx * 550);
+      timers.push(timer);
+    });
+
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      timers.forEach((t) => window.clearTimeout(t));
     };
-  }, [dynamicWaveList, waveSettings]);
+  }, []);
 
   const activeTrack = currentTrack || SEED_TRACKS[0];
 
@@ -245,56 +260,13 @@ export function MyWaveView() {
     }
   };
 
-  const switchWaveWithFastCache = async (wave: WavePreset) => {
-    const state = usePlayerStore.getState();
-    const cached = getCachedWaveTracks(
-      wave,
-      state.waveSettings,
-      state.waveForTwo,
-      state.currentTrack
-    );
-    if (cached.length >= 4) {
-      const { requestId, signal } = beginWaveRequest();
-      setWaveLoading(false);
-      setQueueAndPlay(cached, 0);
-
-      if (isWaveCacheStale(wave, state.waveSettings, state.waveForTwo)) {
-        void fetchFilteredWaveBatch({
-          wave,
-          waveSettings: state.waveSettings,
-          waveForTwo: state.waveForTwo,
-          mode: 'mix',
-          extraExcludeTracks: cached,
-          signal,
-        }).then((fresh) => {
-          const latest = usePlayerStore.getState();
-          if (
-            !isCurrentWaveRequest(requestId) ||
-            signal.aborted ||
-            latest.activeWave.id !== wave.id ||
-            fresh.length === 0
-          ) {
-            return;
-          }
-          const liveFresh = fresh.filter((t) => t.source !== 'seed');
-          if (liveFresh.length > 0) {
-            replaceUpcomingQueue(liveFresh);
-          }
-        });
-      }
-      return;
-    }
-
-    await loadWaveTracks(wave, false);
-  };
-
   const prevReturnNonceRef = useRef(waveReturnRequestNonce);
   useEffect(() => {
     if (prevReturnNonceRef.current !== waveReturnRequestNonce) {
       prevReturnNonceRef.current = waveReturnRequestNonce;
       setActiveWave(WAVE_PRESETS[0]);
       showToast('Возвращаемся в Мою волну');
-      void switchWaveWithFastCache(WAVE_PRESETS[0]);
+      void loadWaveTracks(WAVE_PRESETS[0], false);
     }
   }, [waveReturnRequestNonce]);
 
@@ -310,62 +282,25 @@ export function MyWaveView() {
     }
     setActiveWave(wave);
     showToast(`Запускаем волну «${wave.title}»`);
-    await switchWaveWithFastCache(wave);
+    await loadWaveTracks(wave, false);
   };
 
   const handleShakeWave = async () => {
+    const myWave = resolveWavePresetForShake(WAVE_PRESETS) || WAVE_PRESETS[0];
     setShaking(true);
+    if (activeWave.id !== myWave.id) {
+      setActiveWave(myWave);
+    }
     triggerWaveShake();
     window.setTimeout(() => setShaking(false), 600);
     showToast('Встряхиваем Мою волну — подбираем свежие треки!');
-
-    const state = usePlayerStore.getState();
-    const instantCandidate = pickInstantShakeTrack(
-      activeWave,
-      state.currentTrack,
-      state.queue,
-      state.queueIndex
-    );
-
-    if (instantCandidate) {
-      const { requestId, signal } = beginWaveRequest();
-      setWaveLoading(false);
-      playTrack(instantCandidate);
-
-      void fetchFilteredWaveBatch({
-        wave: activeWave,
-        waveSettings: state.waveSettings,
-        waveForTwo: state.waveForTwo,
-        mode: 'shake',
-        extraExcludeTracks: [instantCandidate, ...state.queue],
-        signal,
-      }).then((fresh) => {
-        const latest = usePlayerStore.getState();
-        if (
-          !isCurrentWaveRequest(requestId) ||
-          signal.aborted ||
-          latest.activeWave.id !== activeWave.id ||
-          fresh.length === 0
-        ) {
-          return;
-        }
-        const liveFresh = fresh.filter(
-          (t) => t.source !== 'seed' && t.id !== instantCandidate.id
-        );
-        if (liveFresh.length > 0) {
-          replaceUpcomingQueue(liveFresh);
-        }
-      });
-      return;
-    }
-
-    await loadWaveTracks(activeWave, true);
+    await loadWaveTracks(myWave, true);
   };
 
   const handlePlayButtonClick = () => {
     if (!isPlaying && (!currentTrack || currentTrack.source === 'seed')) {
       showToast('Запускаем Мою волну...');
-      void switchWaveWithFastCache(activeWave);
+      void loadWaveTracks(activeWave, false);
       return;
     }
     togglePlay();
@@ -431,9 +366,10 @@ export function MyWaveView() {
     ? 'text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.45)]'
     : 'text-[#FFE000] drop-shadow-[0_4px_20px_rgba(0,0,0,0.3)]';
   const effectiveDuration = duration > 0 ? duration : activeTrack.duration || 30;
+  const displayedTime = isScrubbing && scrubSeconds !== null ? scrubSeconds : currentTime;
   const progressPct =
     effectiveDuration > 0
-      ? Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100))
+      ? Math.min(100, Math.max(0, (displayedTime / effectiveDuration) * 100))
       : 0;
   const settingsBadgeText = describeWaveSettings(waveSettings);
 
@@ -466,12 +402,9 @@ export function MyWaveView() {
         shaking={shaking}
         isWaveLoading={isWaveLoading}
         onSelectWave={(wave) => void handleSelectWave(wave)}
+        onPrefetchWave={(wave) => void prefetchWavePreset(wave)}
         onShakeWave={() => void handleShakeWave()}
-        onBackToUsual={() => {
-          setActiveWave(WAVE_PRESETS[0]);
-          showToast('Возвращаемся в Мою волну');
-          void switchWaveWithFastCache(WAVE_PRESETS[0]);
-        }}
+        onBackToUsual={() => void handleSelectWave(WAVE_PRESETS[0])}
       />
 
       {/* Mobile & Tablet Horizontal Wave Strip (< lg) */}
@@ -515,6 +448,7 @@ export function MyWaveView() {
                   <MediaArtwork
                     src={wave.avatarUrl}
                     alt={wave.title}
+                    fallbackQuery={wave.artistName || wave.title}
                     className="w-8 h-8"
                     rounded="rounded-full"
                     palette={wave.colors}
@@ -567,6 +501,7 @@ export function MyWaveView() {
             <MediaArtwork
               src={activeTrack.coverUrl}
               alt={activeTrack.title}
+              fallbackQuery={`${activeTrack.artist} ${activeTrack.title}`}
               className="w-20 h-20 shadow-[0_16px_42px_rgba(0,0,0,0.75)]"
               rounded="rounded-[12px]"
               palette={auraPalette}
@@ -650,7 +585,7 @@ export function MyWaveView() {
               <WaveSettingsSparkIcon className="w-[22px] h-[22px]" />
             </button>
 
-            {/* VibePlayerbarMeta: Frosted glass capsule with full-height progress curtain + invisible range input + hover timecode */}
+            {/* VibePlayerbarMeta: Frosted glass capsule with full-height progress curtain + pointer-capture click/drag scrubber */}
             <div className="relative flex-1 min-w-0 max-w-[520px] xl:max-w-[620px] h-14 xl:h-[60px]">
               {(hoverTime || isScrubbing) && (
                 <div
@@ -659,26 +594,90 @@ export function MyWaveView() {
                   }}
                   className="absolute -top-9 -translate-x-1/2 px-2.5 py-1 rounded-full bg-[#141418]/90 backdrop-blur-md text-[11px] font-mono-tabular text-white whitespace-nowrap shadow-xl pointer-events-none z-40"
                 >
-                  {formatDuration(hoverTime ? hoverTime.seconds : currentTime)} /{' '}
+                  {formatDuration(hoverTime ? hoverTime.seconds : displayedTime)} /{' '}
                   {formatDuration(effectiveDuration)}
                 </div>
               )}
 
-              <div className="relative w-full h-full rounded-full bg-white/[0.10] hover:bg-white/[0.16] border border-white/[0.04] backdrop-blur-xl overflow-hidden flex items-center px-6 gap-2 transition-colors">
+              <div
+                ref={seekCapsuleRef}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 && e.pointerType === 'mouse') return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const target = computePointerSeekTarget(
+                    e.clientX,
+                    rect.left,
+                    rect.width,
+                    effectiveDuration
+                  );
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  isDraggingSeekRef.current = true;
+                  setIsScrubbing(true);
+                  setScrubSeconds(target.seconds);
+                  setHoverTime(target);
+                  audioEngine.seek(target.seconds);
+                }}
+                onPointerMove={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const target = computePointerSeekTarget(
+                    e.clientX,
+                    rect.left,
+                    rect.width,
+                    effectiveDuration
+                  );
+                  setHoverTime(target);
+                  if (isDraggingSeekRef.current) {
+                    setScrubSeconds(target.seconds);
+                    audioEngine.seek(target.seconds);
+                  }
+                }}
+                onPointerUp={(e) => {
+                  if (isDraggingSeekRef.current) {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const target = computePointerSeekTarget(
+                      e.clientX,
+                      rect.left,
+                      rect.width,
+                      effectiveDuration
+                    );
+                    isDraggingSeekRef.current = false;
+                    setIsScrubbing(false);
+                    setScrubSeconds(null);
+                    setHoverTime(target);
+                    audioEngine.seek(target.seconds);
+                    try {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    } catch {
+                      // ignore if already released
+                    }
+                  }
+                }}
+                onPointerCancel={() => {
+                  isDraggingSeekRef.current = false;
+                  setIsScrubbing(false);
+                  setScrubSeconds(null);
+                }}
+                onPointerLeave={() => {
+                  if (!isDraggingSeekRef.current) {
+                    setHoverTime(null);
+                  }
+                }}
+                className="relative w-full h-full rounded-full bg-white/[0.10] hover:bg-white/[0.16] border border-white/[0.04] backdrop-blur-xl overflow-hidden flex items-center px-6 gap-2 transition-colors cursor-pointer select-none touch-none"
+              >
                 {/* Full-height left-to-right progress curtain */}
                 <div
                   aria-hidden="true"
-                  className="absolute inset-y-0 left-0 bg-white/[0.14] pointer-events-none transition-[width] duration-150 ease-out"
+                  className="absolute inset-y-0 left-0 bg-white/[0.14] pointer-events-none transition-[width] duration-100 ease-out"
                   style={{ width: `${progressPct}%` }}
                 />
 
-                {/* Invisible full-capsule seek slider */}
+                {/* Screen-reader / keyboard accessible seek range */}
                 <input
                   type="range"
                   min={0}
                   max={effectiveDuration}
                   step={0.1}
-                  value={Math.min(currentTime, effectiveDuration)}
+                  value={Math.min(displayedTime, effectiveDuration)}
                   aria-label="Управление таймкодом"
                   onChange={(e) => {
                     const nextSec = Number(e.target.value);
@@ -688,21 +687,7 @@ export function MyWaveView() {
                       seconds: nextSec,
                     });
                   }}
-                  onPointerDown={() => setIsScrubbing(true)}
-                  onPointerUp={() => setIsScrubbing(false)}
-                  onMouseMove={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                    setHoverTime({
-                      pct: ratio * 100,
-                      seconds: ratio * effectiveDuration,
-                    });
-                  }}
-                  onMouseLeave={() => {
-                    setIsScrubbing(false);
-                    setHoverTime(null);
-                  }}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-20"
+                  className="sr-only"
                 />
 
                 <span
@@ -713,7 +698,11 @@ export function MyWaveView() {
 
                 <button
                   type="button"
-                  onClick={() => setArtistPanelOpen(true)}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setArtistPanelOpen(true);
+                  }}
                   aria-label="Информация об артисте и треке"
                   title="Об артисте и текст песни"
                   className="relative z-30 w-8 h-8 rounded-full text-white/75 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"

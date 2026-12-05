@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Play,
   Pause,
@@ -21,6 +21,7 @@ import { usePlayerStore } from '../store/usePlayerStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { audioEngine } from '../audio/AudioEngine';
 import { formatDuration } from '../utils/formatters';
+import { computePointerSeekTarget } from '../utils/playbackMath';
 import { MediaArtwork } from './MediaArtwork';
 import { SourceBadge } from './SourceBadge';
 import { fetchArtistApi } from '../api/musicClient';
@@ -59,15 +60,21 @@ export function MiniPlayer() {
 
   const submitRotorFeedback = usePlayerStore((s) => s.submitRotorFeedback);
 
+  const isDraggingSeekRef = useRef(false);
+
   if (!currentTrack) return null;
 
   const liked = likedTracks.some((t) => t.id === currentTrack.id);
-  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const effectiveDuration = duration > 0 ? duration : currentTrack.duration || 30;
+  const progressPct =
+    effectiveDuration > 0
+      ? Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100))
+      : 0;
 
-  const handleSeekClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    audioEngine.seek(ratio * (duration || 30));
+  const seekFromClientX = (clientX: number, el: HTMLDivElement) => {
+    const rect = el.getBoundingClientRect();
+    const target = computePointerSeekTarget(clientX, rect.left, rect.width, effectiveDuration);
+    audioEngine.seek(target.seconds);
   };
 
   const handleDislike = async () => {
@@ -112,16 +119,49 @@ export function MiniPlayer() {
         tabIndex={0}
         aria-label="Прогресс воспроизведения"
         aria-valuemin={0}
-        aria-valuemax={Math.round(duration)}
+        aria-valuemax={Math.round(effectiveDuration)}
         aria-valuenow={Math.round(currentTime)}
-        onClick={handleSeekClick}
-        className="w-full h-1.5 bg-white/10 cursor-pointer group relative"
+        onPointerDown={(e) => {
+          if (e.button !== 0 && e.pointerType === 'mouse') return;
+          isDraggingSeekRef.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          seekFromClientX(e.clientX, e.currentTarget);
+        }}
+        onPointerMove={(e) => {
+          if (isDraggingSeekRef.current) {
+            seekFromClientX(e.clientX, e.currentTarget);
+          }
+        }}
+        onPointerUp={(e) => {
+          if (isDraggingSeekRef.current) {
+            isDraggingSeekRef.current = false;
+            seekFromClientX(e.clientX, e.currentTarget);
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+        }}
+        onPointerCancel={() => {
+          isDraggingSeekRef.current = false;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            audioEngine.seek(Math.min(effectiveDuration, currentTime + 5));
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            audioEngine.seek(Math.max(0, currentTime - 5));
+          }
+        }}
+        className="w-full h-2 hover:h-2.5 bg-white/10 cursor-pointer group relative transition-[height] duration-100 touch-none"
       >
         <div
-          className="h-full bg-[#FFDB4D] transition-all duration-150 relative"
+          className="h-full bg-[#FFDB4D] transition-all duration-100 relative"
           style={{ width: `${progressPct}%` }}
         >
-          <span className="absolute right-0 top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#FFDB4D] opacity-0 group-hover:opacity-100 transition-opacity" />
+          <span className="absolute right-0 top-1/2 -translate-y-1/2 w-3 h-3 rounded-full bg-[#FFDB4D] opacity-0 group-hover:opacity-100 transition-opacity shadow" />
         </div>
       </div>
 
@@ -137,6 +177,7 @@ export function MiniPlayer() {
             <MediaArtwork
               src={currentTrack.coverUrl}
               alt={currentTrack.title}
+              fallbackQuery={`${currentTrack.artist} ${currentTrack.title}`}
               className="w-10 h-10 lg:w-11 lg:h-11"
               rounded="rounded-lg"
               palette={currentTrack.palette}

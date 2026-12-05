@@ -130,8 +130,8 @@ export function Sidebar() {
       />
 
       {/* Desktop seamless left sidebar — pure #000000 with zero dividers */}
-      <aside className="hidden md:flex flex-col justify-between w-[224px] shrink-0 h-full bg-black px-5 py-6 select-none z-30">
-        <div>
+      <aside className="hidden md:flex flex-col w-[224px] shrink-0 h-full bg-black px-5 py-6 select-none z-30 app-drag-region">
+        <div className="app-no-drag">
           <button
             type="button"
             onClick={() => handleNavClick('wave')}
@@ -178,8 +178,10 @@ export function Sidebar() {
           </nav>
         </div>
 
+        <div className="flex-1 min-h-4 app-drag-region" />
+
         {/* Minimal quiet bottom utilities without dividers or clutter */}
-        <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1 app-no-drag">
           <button
             type="button"
             onClick={() => setEqOpen(true)}

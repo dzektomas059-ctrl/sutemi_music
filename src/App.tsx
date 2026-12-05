@@ -1,5 +1,7 @@
 import React, { useEffect, useRef } from 'react';
+import { GripHorizontal } from 'lucide-react';
 import { audioEngine } from './audio/AudioEngine';
+import { isElectronDesktop } from './utils/desktopWindow';
 import {
   fetchChartsApi,
   prefetchHeadApi,
@@ -10,11 +12,9 @@ import {
   beginWaveRequest,
   fetchFilteredWaveBatch,
   isCurrentWaveRequest,
-  prewarmWheelWaves,
   replenishWaveQueueIfNeeded,
 } from './utils/waveLoader';
-import { WAVE_PRESETS } from './data/seedCatalog';
-import { isResolvableWaveTrack } from './utils/playbackMath';
+import { isResolvableWaveTrack, normalizeTrackKey } from './utils/playbackMath';
 import { useLibraryStore } from './store/useLibraryStore';
 import { usePlayerStore } from './store/usePlayerStore';
 import type { Track } from './types/music';
@@ -47,9 +47,15 @@ function buildResolutionPatch(
     audiusId: resolved.audiusId,
     soundcloudId: resolved.soundcloudId,
     jiosaavnId: resolved.jiosaavnId,
+    hifiId: resolved.hifiId,
+    yandexId: resolved.yandexId,
     localServerId: resolved.localServerId,
     navidromeId: resolved.navidromeId,
     cacheTrackKey: resolved.cacheTrackKey,
+    bitrateKbps: resolved.bitrateKbps,
+    codec: resolved.codec,
+    resolvedLatencyMs: resolved.resolvedLatencyMs,
+    providerDiagnostics: resolved.providerDiagnostics,
     fallbackReason: resolved.fallbackReason,
   };
   if (
@@ -63,11 +69,6 @@ function buildResolutionPatch(
 
 export default function App() {
   const activeSection = usePlayerStore((s) => s.activeSection);
-  const collectionTab = usePlayerStore((s) => s.collectionTab);
-  const selectedAlbumId = usePlayerStore((s) => s.selectedAlbum?.id ?? null);
-  const selectedArtistId = usePlayerStore((s) => s.selectedArtist?.id ?? null);
-  const selectedPlaylistId = usePlayerStore((s) => s.selectedPlaylist?.id ?? null);
-  const selectedGenreId = usePlayerStore((s) => s.selectedGenre?.id ?? null);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const volume = usePlayerStore((s) => s.volume);
@@ -76,6 +77,8 @@ export default function App() {
   const eqSettings = usePlayerStore((s) => s.eqSettings);
   const sleepTimerEndsAt = usePlayerStore((s) => s.sleepTimerEndsAt);
   const toastMessage = usePlayerStore((s) => s.toastMessage);
+  const brandTitle = usePlayerStore((s) => s.appSettings.brandTitle);
+  const isDesktopApp = isElectronDesktop();
 
   const hydrate = useLibraryStore((s) => s.hydrate);
   const recordHistory = useLibraryStore((s) => s.recordHistory);
@@ -87,24 +90,8 @@ export default function App() {
   const consecutivePreviewSkipsRef = useRef<number>(0);
   const retryMapRef = useRef<Map<string, number>>(new Map());
   const failedSourcesMapRef = useRef<Map<string, Set<string>>>(new Map());
-  const lastManualSwitchNonceRef = useRef<number>(usePlayerStore.getState().manualSwitchNonce);
-  const mainRef = useRef<HTMLElement>(null);
   const queueLength = usePlayerStore((s) => s.queue.length);
   const queueIndex = usePlayerStore((s) => s.queueIndex);
-
-  // Reset main scroll position when switching views or tabs so new sections don't stay stuck at bottom
-  useEffect(() => {
-    if (mainRef.current) {
-      mainRef.current.scrollTop = 0;
-    }
-  }, [
-    activeSection,
-    collectionTab,
-    selectedAlbumId,
-    selectedArtistId,
-    selectedPlaylistId,
-    selectedGenreId,
-  ]);
 
   // Hydrate IndexedDB on mount
   useEffect(() => {
@@ -161,6 +148,9 @@ export default function App() {
         // Pre-resolve the initial track so the UI starts ready with a full stream instead of 30s preview
         const onlyFull = state.waveSettings.onlyFullTracksInWave !== false;
         const allowYoutube = state.appSettings.enableYoutubeFallback !== false;
+        const enablePreviewFallback = state.appSettings.enablePreviewFallback !== false;
+        const preferredQuality =
+          state.appSettings.preferHighQualityStream !== false ? 'lossless' : 'high';
         const maxProbe = onlyFull ? Math.min(3, playable.length) : 1;
 
         for (let idx = 0; idx < maxProbe; idx += 1) {
@@ -183,7 +173,12 @@ export default function App() {
             duration: candidate.duration,
             allowYoutube,
             youtubeVideoId: candidate.youtubeVideoId,
+            isrc: candidate.isrc,
+            yandexId: candidate.yandexId,
+            enablePreviewFallback,
+            preferredQuality,
             preferredSource: 'auto',
+            signal,
           });
 
           if (cancelled || signal.aborted || !isCurrentWaveRequest(requestId)) return;
@@ -222,14 +217,6 @@ export default function App() {
         }
       } catch {
         // Keep queue unchanged if network is temporarily unavailable
-      } finally {
-        if (!cancelled) {
-          window.setTimeout(() => {
-            if (cancelled) return;
-            const latest = usePlayerStore.getState();
-            void prewarmWheelWaves(WAVE_PRESETS, latest.waveSettings, () => cancelled);
-          }, 900);
-        }
       }
     };
 
@@ -254,7 +241,7 @@ export default function App() {
       failedTrack: Track
     ) => {
       consecutiveFailuresRef.current += 1;
-      const maxSkips = Math.max(1, Math.min(5, store.queue.length));
+      const maxSkips = Math.max(1, Math.min(3, store.queue.length));
       if (store.queue.length > 1 && consecutiveFailuresRef.current < maxSkips) {
         store.showToast(
           `Не удалось загрузить аудиопоток для «${failedTrack.title}», переключаем дальше`
@@ -289,18 +276,23 @@ export default function App() {
         failedTrack.source === 'soundcloud' ||
         failedTrack.source === 'jiosaavn' ||
         failedTrack.source === 'audius' ||
-        failedTrack.source === 'navidrome'
+        failedTrack.source === 'navidrome' ||
+        failedTrack.source === 'hifi' ||
+        failedTrack.source === 'yandex'
       ) {
         excludedSet.add(failedTrack.source);
       }
 
-      // Retry alternative full-track backends (YouTube -> JioSaavn -> SoundCloud -> Audius) before touching preview
-      if (failedTrack.resolvedSource !== 'preview' && attempt < 3) {
+      // Retry alternative full-track backends (HiFi -> Yandex -> YouTube -> SoundCloud -> JioSaavn -> Audius) before preview
+      if (failedTrack.resolvedSource !== 'preview' && attempt < 4) {
         const nextAttempt = attempt + 1;
         retryMapRef.current.set(failedTrack.id, nextAttempt);
         const excludeSources = Array.from(excludedSet);
         const allowYoutube =
           store.appSettings.enableYoutubeFallback !== false && !excludedSet.has('youtube');
+        const allowPreviewConfig = store.appSettings.enablePreviewFallback !== false;
+        const preferredQuality =
+          store.appSettings.preferHighQualityStream !== false ? 'lossless' : 'high';
 
         store.setResolvingTrack(true);
         void resolvePlaybackApi({
@@ -314,6 +306,10 @@ export default function App() {
           duration: failedTrack.duration,
           allowYoutube,
           youtubeVideoId: failedTrack.youtubeVideoId,
+          isrc: failedTrack.isrc,
+          yandexId: failedTrack.yandexId,
+          enablePreviewFallback: allowPreviewConfig,
+          preferredQuality,
           excludeSources,
           preferredSource: 'auto',
         })
@@ -328,13 +324,15 @@ export default function App() {
             const skipPreviewInWave =
               latestState.activeSection === 'wave' &&
               latestState.waveSettings.onlyFullTracksInWave !== false;
+            const allowPreviewFallback =
+              latestState.appSettings.enablePreviewFallback !== false && !skipPreviewInWave;
 
             if (
               resolved &&
               resolved.resolvedSource !== 'none' &&
               resolved.audioUrl &&
               resolved.audioUrl !== failedTrack.audioUrl &&
-              !(skipPreviewInWave && resolved.resolvedSource === 'preview')
+              !(resolved.resolvedSource === 'preview' && !allowPreviewFallback)
             ) {
               const patch = buildResolutionPatch(resolved, failedTrack);
               latestState.patchTrackResolution(failedTrack.id, patch);
@@ -343,7 +341,7 @@ export default function App() {
             }
 
             if (
-              !skipPreviewInWave &&
+              allowPreviewFallback &&
               failedTrack.previewUrl &&
               failedTrack.previewUrl !== failedTrack.audioUrl &&
               !failedTrack.previewUrl.toLowerCase().includes('.m4v')
@@ -369,9 +367,11 @@ export default function App() {
       const skipPreviewInWave =
         store.activeSection === 'wave' &&
         store.waveSettings.onlyFullTracksInWave !== false;
+      const allowPreviewFallback =
+        store.appSettings.enablePreviewFallback !== false && !skipPreviewInWave;
 
       if (
-        !skipPreviewInWave &&
+        allowPreviewFallback &&
         failedTrack.resolvedSource !== 'preview' &&
         failedTrack.previewUrl &&
         failedTrack.previewUrl !== failedTrack.audioUrl &&
@@ -442,80 +442,119 @@ export default function App() {
     }
 
     let cancelled = false;
+    let prefetchTimer: number | null = null;
+    const resolveController = new AbortController();
 
-    const triggerNextPrefetch = () => {
+    const runNextPrefetch = () => {
       const state = usePlayerStore.getState();
-      if (state.queue.length <= 1) return;
+      if (state.queue.length <= 1 || cancelled) return;
 
       const allowYt = state.appSettings.enableYoutubeFallback !== false;
+      const allowPreviewConfig = state.appSettings.enablePreviewFallback !== false;
+      const preferredQuality =
+        state.appSettings.preferHighQualityStream !== false ? 'lossless' : 'high';
+      const offsets = [1, 2];
 
-      const prefetchOffset = async (offset: number) => {
-        const latestState = usePlayerStore.getState();
-        if (latestState.queue.length <= 1) return;
-        let idx = latestState.queueIndex + offset;
-        if (idx >= latestState.queue.length) {
-          if (latestState.repeatMode === 'all' || latestState.activeSection === 'wave') {
-            idx = idx % latestState.queue.length;
+      const keepKeySet = new Set<string>();
+      const curKey = normalizeTrackKey(currentTrack.artist, currentTrack.title);
+      if (curKey) keepKeySet.add(curKey);
+      for (const offset of offsets) {
+        let idx = state.queueIndex + offset;
+        if (idx >= state.queue.length) {
+          if (state.repeatMode === 'all' || state.activeSection === 'wave') {
+            idx = idx % state.queue.length;
           } else {
-            return;
+            continue;
           }
         }
-        const next = latestState.queue[idx];
-        if (
-          !next ||
-          next.id === currentTrack.id ||
-          next.isPodcastEpisode ||
-          next.source === 'local' ||
-          next.source === 'navidrome' ||
-          next.audioUrl.startsWith('blob:')
-        ) {
-          return;
+        const cand = state.queue[idx];
+        if (cand) {
+          const k = normalizeTrackKey(cand.artist, cand.title);
+          if (k) keepKeySet.add(k);
         }
-
-        const previewUrl =
-          next.previewUrl ||
-          (next.source === 'deezer' || next.source === 'itunes' ? next.audioUrl : '');
-
-        if (!next.resolvedSource && !prefetchedIdsRef.current.has(next.id)) {
-          prefetchedIdsRef.current.add(next.id);
-          const res = await resolvePlaybackApi({
-            artist: next.artist,
-            title: next.title,
-            previewUrl,
-            duration: next.duration,
-            allowYoutube: allowYt,
-            youtubeVideoId: next.youtubeVideoId,
-            preferredSource: 'auto',
-          });
-          if (res && res.resolvedSource !== 'none' && res.audioUrl) {
-            usePlayerStore
-              .getState()
-              .patchTrackResolution(next.id, buildResolutionPatch(res, next));
-          }
-        }
-
-        if (offset <= 2 && !warmedHeadIdsRef.current.has(next.id)) {
-          warmedHeadIdsRef.current.add(next.id);
-          void prefetchHeadApi({
-            artist: next.artist,
-            title: next.title,
-            previewUrl,
-            duration: next.duration,
-            allowYoutube: allowYt,
-            youtubeVideoId: next.youtubeVideoId,
-          });
-        }
-      };
+      }
+      const keepTrackKeys = Array.from(keepKeySet);
 
       void (async () => {
-        await Promise.all([prefetchOffset(1), prefetchOffset(2)]);
-        await prefetchOffset(3);
+        for (const offset of offsets) {
+          if (cancelled) break;
+          const latestState = usePlayerStore.getState();
+          if (latestState.queue.length <= 1) break;
+          let idx = latestState.queueIndex + offset;
+          if (idx >= latestState.queue.length) {
+            if (latestState.repeatMode === 'all' || latestState.activeSection === 'wave') {
+              idx = idx % latestState.queue.length;
+            } else {
+              continue;
+            }
+          }
+          const next = latestState.queue[idx];
+          if (
+            !next ||
+            next.id === currentTrack.id ||
+            next.isPodcastEpisode ||
+            next.source === 'local' ||
+            next.source === 'navidrome' ||
+            next.audioUrl.startsWith('blob:')
+          ) {
+            continue;
+          }
+
+          const previewUrl =
+            next.previewUrl ||
+            (next.source === 'deezer' || next.source === 'itunes' ? next.audioUrl : '');
+
+          if (!next.resolvedSource && !prefetchedIdsRef.current.has(next.id)) {
+            prefetchedIdsRef.current.add(next.id);
+            const res = await resolvePlaybackApi({
+              artist: next.artist,
+              title: next.title,
+              previewUrl,
+              duration: next.duration,
+              allowYoutube: allowYt,
+              youtubeVideoId: next.youtubeVideoId,
+              isrc: next.isrc,
+              yandexId: next.yandexId,
+              enablePreviewFallback: allowPreviewConfig,
+              preferredQuality,
+              preferredSource: 'auto',
+            });
+            if (cancelled) break;
+            if (res && res.resolvedSource !== 'none' && res.audioUrl) {
+              usePlayerStore
+                .getState()
+                .patchTrackResolution(next.id, buildResolutionPatch(res, next));
+            }
+          }
+
+          if (!cancelled && !warmedHeadIdsRef.current.has(next.id)) {
+            warmedHeadIdsRef.current.add(next.id);
+            void prefetchHeadApi({
+              artist: next.artist,
+              title: next.title,
+              previewUrl,
+              duration: next.duration,
+              allowYoutube: allowYt,
+              youtubeVideoId: next.youtubeVideoId,
+              isrc: next.isrc,
+              keepTrackKeys,
+            });
+          }
+        }
       })();
     };
 
-    const currentSwitchNonce = usePlayerStore.getState().manualSwitchNonce;
-    const isManualCut = currentSwitchNonce !== lastManualSwitchNonceRef.current;
-    lastManualSwitchNonceRef.current = currentSwitchNonce;
+    const scheduleNextPrefetch = () => {
+      if (prefetchTimer !== null) {
+        window.clearTimeout(prefetchTimer);
+      }
+      prefetchTimer = window.setTimeout(() => {
+        prefetchTimer = null;
+        if (!cancelled) {
+          runNextPrefetch();
+        }
+      }, 350);
+    };
 
     const alreadyResolved =
       (Boolean(currentTrack.resolvedSource) &&
@@ -538,14 +577,21 @@ export default function App() {
       if (st.activeSection === 'wave' && currentTrack.source !== 'seed') {
         st.submitRotorFeedback('trackStarted', currentTrack, 0);
       }
-      void audioEngine.loadAndPlay(currentTrack, true, 0, { immediateCut: isManualCut });
+      void audioEngine.loadAndPlay(currentTrack, true);
       void recordHistory(currentTrack);
-      triggerNextPrefetch();
-      return;
+      scheduleNextPrefetch();
+      return () => {
+        cancelled = true;
+        if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
+      };
     }
 
-    const allowYoutube = usePlayerStore.getState().appSettings.enableYoutubeFallback !== false;
-    usePlayerStore.getState().setResolvingTrack(true);
+    const stInitial = usePlayerStore.getState();
+    const allowYoutube = stInitial.appSettings.enableYoutubeFallback !== false;
+    const enablePreviewFallback = stInitial.appSettings.enablePreviewFallback !== false;
+    const preferredQuality =
+      stInitial.appSettings.preferHighQualityStream !== false ? 'lossless' : 'high';
+    stInitial.setResolvingTrack(true);
     audioEngine.pause();
 
     void (async () => {
@@ -561,7 +607,12 @@ export default function App() {
           duration: currentTrack.duration,
           allowYoutube,
           youtubeVideoId: currentTrack.youtubeVideoId,
+          isrc: currentTrack.isrc,
+          yandexId: currentTrack.yandexId,
+          enablePreviewFallback,
+          preferredQuality,
           preferredSource: 'auto',
+          signal: resolveController.signal,
         });
 
         if (cancelled) return;
@@ -574,15 +625,22 @@ export default function App() {
         const onlyFullInWave =
           latestState.activeSection === 'wave' &&
           latestState.waveSettings.onlyFullTracksInWave !== false;
+        const allowPreviewForTrack =
+          latestState.appSettings.enablePreviewFallback !== false && !onlyFullInWave;
 
-        if (resolved && resolved.resolvedSource !== 'none' && resolved.audioUrl) {
+        if (
+          resolved &&
+          resolved.resolvedSource !== 'none' &&
+          resolved.audioUrl &&
+          !(resolved.resolvedSource === 'preview' && !latestState.appSettings.enablePreviewFallback)
+        ) {
           const patch = buildResolutionPatch(resolved, latest);
           latestState.patchTrackResolution(latest.id, patch);
 
           if (resolved.resolvedSource === 'preview' && onlyFullInWave) {
             if (
               latestState.queue.length > 1 &&
-              consecutivePreviewSkipsRef.current < Math.min(5, latestState.queue.length - 1)
+              consecutivePreviewSkipsRef.current < Math.min(2, latestState.queue.length - 1)
             ) {
               consecutivePreviewSkipsRef.current += 1;
               latestState.nextTrack({ manual: false });
@@ -598,37 +656,43 @@ export default function App() {
           if (latestState.activeSection === 'wave') {
             latestState.submitRotorFeedback('trackStarted', updatedTrack, 0);
           }
-          await audioEngine.loadAndPlay(updatedTrack, true, 0, { immediateCut: isManualCut });
+          await audioEngine.loadAndPlay(updatedTrack, true);
           void recordHistory(updatedTrack);
         } else if (
           latest.audioUrl &&
           !(
-            onlyFullInWave &&
+            !allowPreviewForTrack &&
             (latest.source === 'deezer' || latest.source === 'itunes' || latest.duration <= 45)
           )
         ) {
           if (latestState.activeSection === 'wave') {
             latestState.submitRotorFeedback('trackStarted', latest, 0);
           }
-          await audioEngine.loadAndPlay(latest, true, 0, { immediateCut: isManualCut });
+          await audioEngine.loadAndPlay(latest, true);
           void recordHistory(latest);
         } else if (
           onlyFullInWave &&
           latestState.queue.length > 1 &&
-          consecutivePreviewSkipsRef.current < Math.min(5, latestState.queue.length - 1)
+          consecutivePreviewSkipsRef.current < Math.min(2, latestState.queue.length - 1)
         ) {
           consecutivePreviewSkipsRef.current += 1;
           latestState.nextTrack({ manual: false });
           void replenishWaveQueueIfNeeded(true);
           return;
-        } else if (latest.audioUrl) {
+        } else if ((allowPreviewForTrack || enablePreviewFallback) && latest.audioUrl) {
           consecutivePreviewSkipsRef.current = 0;
-          await audioEngine.loadAndPlay(latest, true, 0, { immediateCut: isManualCut });
+          await audioEngine.loadAndPlay(latest, true);
           void recordHistory(latest);
         } else {
+          if (resolved?.providerDiagnostics) {
+            latestState.patchTrackResolution(latest.id, {
+              providerDiagnostics: resolved.providerDiagnostics,
+              fallbackReason: resolved.fallbackReason || resolved.error,
+            });
+          }
           const store = usePlayerStore.getState();
           consecutiveFailuresRef.current += 1;
-          const maxSkips = Math.max(1, Math.min(5, store.queue.length));
+          const maxSkips = Math.max(1, Math.min(3, store.queue.length));
           if (store.queue.length > 1 && consecutiveFailuresRef.current < maxSkips) {
             store.showToast(
               `Не удалось загрузить аудиопоток для «${latest.title}», переключаем дальше`
@@ -637,11 +701,15 @@ export default function App() {
           } else {
             consecutiveFailuresRef.current = 0;
             store.setIsPlaying(false);
-            store.showToast(`Не удалось загрузить аудиопоток для «${latest.title}»`);
+            store.showToast(
+              !enablePreviewFallback
+                ? `Полный трек для «${latest.title}» не найден (30с превью отключено)`
+                : `Не удалось загрузить аудиопоток для «${latest.title}»`
+            );
           }
         }
 
-        triggerNextPrefetch();
+        scheduleNextPrefetch();
       } finally {
         if (!cancelled) {
           usePlayerStore.getState().setResolvingTrack(false);
@@ -651,6 +719,8 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      resolveController.abort();
+      if (prefetchTimer !== null) window.clearTimeout(prefetchTimer);
       usePlayerStore.getState().setResolvingTrack(false);
     };
   }, [currentTrack?.id, isPlaying]);
@@ -766,20 +836,37 @@ export default function App() {
   }, []);
 
   return (
-    <div className="h-screen h-[100dvh] w-full bg-black text-white flex flex-col md:flex-row overflow-hidden">
-      <Sidebar />
+    <div className="h-screen w-screen bg-black text-white flex flex-col overflow-hidden">
+      {isDesktopApp && (
+        <header
+          data-testid="desktop-titlebar"
+          aria-label="Заголовок окна для перемещения"
+          className="app-drag-region h-9 w-full shrink-0 bg-black border-b border-white/[0.06] flex items-center justify-between pl-4 pr-[148px] select-none z-[55]"
+        >
+          <div className="flex items-center gap-2 min-w-0 text-[11px] font-semibold text-zinc-400">
+            <GripHorizontal className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            <span className="truncate">{brandTitle || 'Sutemi Музыка'}</span>
+          </div>
+          {currentTrack && currentTrack.source !== 'seed' && (
+            <span className="hidden sm:block text-[11px] text-zinc-500 truncate max-w-[45%]">
+              {currentTrack.artist} — {currentTrack.title}
+            </span>
+          )}
+        </header>
+      )}
 
-      <main
-        ref={mainRef}
-        className="flex-1 min-h-0 md:h-full overflow-y-auto overflow-x-hidden overscroll-y-contain relative bg-black"
-      >
-        {activeSection === 'wave' && <MyWaveView />}
-        {activeSection === 'search' && <SearchView />}
-        {activeSection === 'trends' && <TrendsView />}
-        {activeSection === 'concerts' && <ConcertsView />}
-        {activeSection === 'podcasts' && <PodcastsView />}
-        {activeSection === 'collection' && <CollectionView />}
-      </main>
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden relative">
+        <Sidebar />
+
+        <main className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative bg-black">
+          {activeSection === 'wave' && <MyWaveView />}
+          {activeSection === 'search' && <SearchView />}
+          {activeSection === 'trends' && <TrendsView />}
+          {activeSection === 'concerts' && <ConcertsView />}
+          {activeSection === 'podcasts' && <PodcastsView />}
+          {activeSection === 'collection' && <CollectionView />}
+        </main>
+      </div>
 
       {/* Persistent bottom mini-player shown on all sections except Моя волна */}
       {activeSection !== 'wave' && <MiniPlayer />}
@@ -796,7 +883,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed top-5 right-5 z-[60] px-4 py-2.5 rounded-xl bg-[#1e1e24]/95 border border-white/15 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl"
+          className={`fixed ${isDesktopApp ? 'top-12' : 'top-5'} right-5 z-[60] px-4 py-2.5 rounded-xl bg-[#1e1e24]/95 border border-white/15 text-xs font-semibold text-white shadow-2xl backdrop-blur-xl`}
         >
           {toastMessage}
         </div>

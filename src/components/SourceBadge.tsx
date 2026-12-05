@@ -8,6 +8,7 @@ import {
   Clock,
   Podcast,
   Waves,
+  Sparkles,
 } from 'lucide-react';
 import type { ResolvedPlaybackSource, Track } from '../types/music';
 import { usePlayerStore } from '../store/usePlayerStore';
@@ -18,6 +19,8 @@ export function getEffectiveSource(track: Track | null): ResolvedPlaybackSource 
   if (track.isPodcastEpisode || track.source === 'podcast') return 'podcast';
   if (track.source === 'local') return 'local';
   if (track.source === 'navidrome') return 'navidrome';
+  if (track.source === 'hifi') return 'hifi';
+  if (track.source === 'yandex') return 'yandex';
   if (track.source === 'audius') return 'audius';
   if (track.source === 'soundcloud') return 'soundcloud';
   if (track.source === 'jiosaavn') return 'jiosaavn';
@@ -39,6 +42,16 @@ const SOURCE_META: Record<
     label: 'Кэш (Студия)',
     colorClass: 'text-sky-300 border-sky-400/25 bg-sky-500/10',
     Icon: Database,
+  },
+  hifi: {
+    label: 'HiFi · Lossless',
+    colorClass: 'text-emerald-200 border-emerald-400/30 bg-emerald-500/15',
+    Icon: Sparkles,
+  },
+  yandex: {
+    label: 'Яндекс Музыка',
+    colorClass: 'text-yellow-300 border-yellow-400/30 bg-yellow-500/15',
+    Icon: Music,
   },
   youtube: {
     label: 'YouTube Music',
@@ -95,13 +108,20 @@ export function SourceBadge({
   const src = getEffectiveSource(track);
   const meta = SOURCE_META[src] || SOURCE_META.preview;
   const Icon = meta.Icon;
+  const techDetails = [
+    track.codec,
+    track.bitrateKbps ? `${track.bitrateKbps} kbps` : '',
+    track.resolvedLatencyMs ? `${track.resolvedLatencyMs} мс` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <button
       type="button"
       onClick={() => setSourceModalOpen(true, track)}
       data-testid="source-badge"
-      title={`Источник аудио: ${meta.label}. Нажмите для выбора или диагностики`}
+      title={`Источник аудио: ${meta.label}${techDetails ? ` (${techDetails})` : ''}. Нажмите для выбора или диагностики`}
       className={`inline-flex items-center gap-1.5 rounded-full border backdrop-blur-md transition-opacity hover:opacity-100 opacity-90 cursor-pointer whitespace-nowrap ${
         compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-1 text-[11px]'
       } font-semibold ${meta.colorClass}`}

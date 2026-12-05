@@ -1,10 +1,8 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { Request, Response } from 'express';
 import {
   computeLruEvictions,
@@ -14,17 +12,22 @@ import {
   scoreSoundCloudCandidate,
   scoreYouTubeStudioCandidate,
 } from '../utils/playbackMath';
+import { generateSearchQueries, scoreCandidateMatch } from '../utils/trackMatcher';
 import type { YouTubeCandidate } from '../types/music';
+import {
+  APP_DATA_DIR,
+  getEffectiveBrowserCookiesSource,
+  getYoutubeCookiesFilePath,
+} from './providersConfig';
+import { runTrackedProcess } from './processManager';
 
-const execFileAsync = promisify(execFile);
-
-const DATA_DIR = process.env.APP_DATA_DIR || path.resolve(process.cwd(), '.data');
+const DATA_DIR = APP_DATA_DIR;
 const CACHE_DIR = path.join(DATA_DIR, 'audio-cache');
 const CACHE_INDEX_FILE = path.join(CACHE_DIR, 'index.json');
 const MIN_VALID_AUDIO_BYTES = 10 * 1024; // > 10 KB sanity check
 
 const DEFAULT_MAX_CACHE_MB = 1536; // 1.5 GB default LRU disk cache
-export const YTDLP_INSTALL_HINT = 'winget install yt-dlp Gyan.FFmpeg';
+export const YTDLP_INSTALL_HINT = 'winget install yt-dlp Gyan.FFmpeg DenoLand.Deno';
 
 export interface CachedAudioEntry {
   key: string; // 16-char sha1 hash of normalized artist::title
@@ -60,6 +63,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.ogg': 'audio/ogg',
   '.aac': 'audio/aac',
   '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
 };
 
 let diagnostics: BinaryDiagnostics = {
@@ -77,6 +81,21 @@ let cacheMaxMb = DEFAULT_MAX_CACHE_MB;
 const inFlightResolutions = new Map<string, Promise<CachedAudioEntry | null>>();
 let persistTimer: NodeJS.Timeout | null = null;
 let lastYtDlpError = '';
+
+const YTDLP_STREAM_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+interface YtDlpDirectStreamInfo {
+  directUrl: string;
+  videoId: string;
+  ytTitle: string;
+  durationSec: number;
+  mimeType: string;
+  boundedRange: boolean;
+  bitrateKbps?: number;
+  codec?: string;
+  httpHeaders?: { userAgent?: string; referer?: string; origin?: string };
+}
+const ytdlpDirectStreamCache = new Map<string, { data: YtDlpDirectStreamInfo; cachedAt: number }>();
+const ytdlpDirectInFlight = new Map<string, Promise<YtDlpDirectStreamInfo | null>>();
 
 export function getLastYtDlpError(): string {
   return lastYtDlpError;
@@ -132,11 +151,9 @@ function isSafeHttpUrl(rawUrl: string): boolean {
 
 async function runQuickVersion(bin: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync(bin, args, {
-      timeout: 3500,
-      windowsHide: true,
-    });
-    const firstLine = stdout.split(/\r?\n/)[0]?.trim() || '';
+    const res = await runTrackedProcess(bin, args, { timeoutMs: 3500 });
+    if (res.exitCode !== 0 && !res.stdout.trim()) return null;
+    const firstLine = res.stdout.split(/\r?\n/)[0]?.trim() || '';
     return firstLine || 'ok';
   } catch {
     return null;
@@ -171,6 +188,48 @@ export async function detectBinaries(): Promise<BinaryDiagnostics> {
     checkedAt: Date.now(),
   };
   return diagnostics;
+}
+
+export async function updateYtDlpBinary(): Promise<{
+  ok: boolean;
+  version: string;
+  message: string;
+}> {
+  if (!diagnostics.ytdlpInstalled) {
+    await detectBinaries();
+    if (!diagnostics.ytdlpInstalled) {
+      return {
+        ok: false,
+        version: '',
+        message: `yt-dlp не найден. Установите командой: ${YTDLP_INSTALL_HINT}`,
+      };
+    }
+  }
+  try {
+    const res = await runTrackedProcess('yt-dlp', ['-U'], { timeoutMs: 25000 });
+    await detectBinaries();
+    const out = `${res.stdout} ${res.stderr}`.trim();
+    if (res.exitCode === 0) {
+      return {
+        ok: true,
+        version: diagnostics.ytdlpVersion,
+        message: out.includes('up to date')
+          ? `yt-dlp актуален (${diagnostics.ytdlpVersion})`
+          : `yt-dlp обновлён до ${diagnostics.ytdlpVersion}`,
+      };
+    }
+    return {
+      ok: false,
+      version: diagnostics.ytdlpVersion,
+      message: out.slice(0, 180) || 'Не удалось обновить yt-dlp',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      version: diagnostics.ytdlpVersion,
+      message: err instanceof Error ? err.message : 'Ошибка обновления yt-dlp',
+    };
+  }
 }
 
 export async function initYtDlpAndCache(maxMb?: number): Promise<void> {
@@ -227,7 +286,9 @@ export function getAudioCacheStats(): {
 
 async function persistCacheIndex(): Promise<void> {
   await fsp.mkdir(CACHE_DIR, { recursive: true });
-  await fsp.writeFile(CACHE_INDEX_FILE, JSON.stringify(cacheIndex, null, 2), 'utf8');
+  const tmpFile = `${CACHE_INDEX_FILE}.${process.pid}.${Date.now()}.tmp`;
+  await fsp.writeFile(tmpFile, JSON.stringify(cacheIndex, null, 2), 'utf8');
+  await fsp.rename(tmpFile, CACHE_INDEX_FILE);
 }
 
 function schedulePersistCacheIndex(): void {
@@ -261,6 +322,7 @@ async function enforceLruLimit(): Promise<void> {
 export async function clearDiskAudioCache(): Promise<{ cleared: number }> {
   const entries = Object.values(cacheIndex);
   cacheIndex = {};
+  ytdlpDirectStreamCache.clear();
   for (const item of entries) {
     const filePath = path.resolve(CACHE_DIR, item.fileName);
     if (filePath.startsWith(CACHE_DIR + path.sep)) {
@@ -340,6 +402,7 @@ const EXT_BY_MIME: Record<string, string> = {
   'audio/ogg': '.ogg',
   'audio/aac': '.aac',
   'audio/wav': '.wav',
+  'audio/flac': '.flac',
 };
 
 export async function writeBufferToDiskAudioCache(params: {
@@ -377,7 +440,7 @@ export async function writeBufferToDiskAudioCache(params: {
 }
 
 export function streamCachedAudioFile(trackKeyHash: string, req: Request, res: Response): void {
-  if (!/^[a-f0-9]{16}$/i.test(trackKeyHash)) {
+  if (!/^[a-f0-9]{16,40}$/i.test(trackKeyHash)) {
     res.status(400).send('Invalid track cache key');
     return;
   }
@@ -409,7 +472,6 @@ export function streamCachedAudioFile(trackKeyHash: string, req: Request, res: R
   const rangeHeader = req.headers.range;
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Type', entry.mimeType || 'audio/mp4');
-  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'public, max-age=86400');
 
   if (rangeHeader) {
@@ -441,29 +503,46 @@ export function streamCachedAudioFile(trackKeyHash: string, req: Request, res: R
   stream.pipe(res);
 }
 
-function buildYtDlpJsFlags(includeRemoteEjs: boolean): string[] {
-  const flags: string[] = ['--force-ipv4'];
+function buildYtDlpBaseFlags(options?: { includeRemoteEjs?: boolean; poToken?: string }): string[] {
+  const flags: string[] = ['--force-ipv4', '--socket-timeout', '6'];
+
   if (diagnostics.jsRuntime === 'deno') {
     flags.push('--js-runtimes', 'deno');
   } else if (diagnostics.jsRuntime === 'node') {
     flags.push('--js-runtimes', 'node');
   }
-  if (includeRemoteEjs && diagnostics.jsRuntime !== 'none') {
+
+  if (options?.includeRemoteEjs && diagnostics.jsRuntime !== 'none') {
     flags.push('--remote-components', 'ejs:github');
   }
+
+  const cookiePath = getYoutubeCookiesFilePath();
+  if (cookiePath) {
+    flags.push('--cookies', cookiePath);
+  } else {
+    const browser = getEffectiveBrowserCookiesSource();
+    if (browser) {
+      flags.push('--cookies-from-browser', browser);
+    }
+  }
+
+  if (options?.poToken) {
+    const safeToken = options.poToken.replace(/[^A-Za-z0-9._-]/g, '');
+    if (safeToken) {
+      flags.push('--extractor-args', `youtube:player_client=web_safari,mweb;po_token=web+${safeToken}`);
+    }
+  }
+
   return flags;
 }
 
-function classifyYtDlpFailure(err: unknown): string {
-  const raw =
-    (err as { stderr?: string; message?: string })?.stderr ||
-    (err instanceof Error ? err.message : String(err));
-  const lower = raw.toLowerCase();
+function classifyYtDlpFailure(rawText: string): string {
+  const lower = rawText.toLowerCase();
   if (lower.includes('sign in') || lower.includes('bot') || lower.includes('cookies')) {
-    return 'Bot check / Sign in (yt-dlp заблокирован без cookies на облачном IP)';
+    return 'Bot check / Sign in (загрузите cookies.txt или выберите браузер в Настройках)';
   }
   if (lower.includes('age') || lower.includes('explicit')) {
-    return 'Возрастное ограничение YouTube (Explicit)';
+    return 'Возрастное ограничение YouTube (нужны cookies)';
   }
   if (lower.includes('403')) {
     return 'YouTube отклонил поток (HTTP 403)';
@@ -474,28 +553,49 @@ function classifyYtDlpFailure(err: unknown): string {
   return 'yt-dlp не смог получить поток';
 }
 
-async function execYtDlpWithFallback(argsWithoutJs: string[], timeoutMs: number): Promise<string> {
-  const attemptArgs = [
-    [...buildYtDlpJsFlags(true), ...argsWithoutJs],
-    [...buildYtDlpJsFlags(false), ...argsWithoutJs],
-  ];
+async function execYtDlpSingleShot(
+  argsWithoutBase: string[],
+  timeoutMs: number,
+  options?: { signal?: AbortSignal; poToken?: string }
+): Promise<string> {
+  const firstArgs = [...buildYtDlpBaseFlags({ poToken: options?.poToken }), ...argsWithoutBase];
+  const res = await runTrackedProcess('yt-dlp', firstArgs, {
+    timeoutMs,
+    maxBufferBytes: 12 * 1024 * 1024,
+    signal: options?.signal,
+  });
 
-  let lastErr: unknown;
-  for (const args of attemptArgs) {
-    try {
-      const { stdout } = await execFileAsync('yt-dlp', args, {
-        timeout: timeoutMs,
-        maxBuffer: 10 * 1024 * 1024,
-        windowsHide: true,
-      });
-      lastYtDlpError = '';
-      return stdout;
-    } catch (err) {
-      lastErr = err;
-    }
+  if (res.exitCode === 0 && res.stdout.trim()) {
+    lastYtDlpError = '';
+    return res.stdout;
   }
-  lastYtDlpError = classifyYtDlpFailure(lastErr);
-  throw lastErr;
+
+  // Only retry once with --remote-components ejs:github if failure actually indicates challenge/ejs
+  const errLower = (res.stderr || '').toLowerCase();
+  if (
+    !options?.signal?.aborted &&
+    diagnostics.jsRuntime !== 'none' &&
+    (errLower.includes('ejs') || errLower.includes('challenge') || errLower.includes('nsig'))
+  ) {
+    const retryArgs = [
+      ...buildYtDlpBaseFlags({ includeRemoteEjs: true, poToken: options?.poToken }),
+      ...argsWithoutBase,
+    ];
+    const retryRes = await runTrackedProcess('yt-dlp', retryArgs, {
+      timeoutMs,
+      maxBufferBytes: 12 * 1024 * 1024,
+      signal: options?.signal,
+    });
+    if (retryRes.exitCode === 0 && retryRes.stdout.trim()) {
+      lastYtDlpError = '';
+      return retryRes.stdout;
+    }
+    lastYtDlpError = classifyYtDlpFailure(retryRes.stderr || res.stderr || 'yt-dlp error');
+    throw new Error(lastYtDlpError);
+  }
+
+  lastYtDlpError = classifyYtDlpFailure(res.stderr || 'yt-dlp error');
+  throw new Error(lastYtDlpError);
 }
 
 interface YtDlpJsonItem {
@@ -508,19 +608,23 @@ interface YtDlpJsonItem {
   thumbnail?: string;
   url?: string;
   ext?: string;
+  abr?: number;
+  acodec?: string;
   http_headers?: Record<string, string>;
 }
 
 export async function searchStudioCandidatesWithYtDlp(
   artist: string,
   title: string,
-  expectedDurationSec = 0
+  expectedDurationSec = 0,
+  signal?: AbortSignal
 ): Promise<YouTubeCandidate[]> {
-  if (!diagnostics.ytdlpInstalled) return [];
+  if (!diagnostics.ytdlpInstalled || signal?.aborted) return [];
 
-  const query = `${artist} - ${title} audio topic`;
+  const queries = generateSearchQueries({ artist, title });
+  const query = queries[0] || `${artist} - ${title} official audio`;
   try {
-    const stdout = await execYtDlpWithFallback(
+    const stdout = await execYtDlpSingleShot(
       [
         '--dump-json',
         '--skip-download',
@@ -529,7 +633,8 @@ export async function searchStudioCandidatesWithYtDlp(
         '--ignore-errors',
         `ytsearch5:${query}`,
       ],
-      18000
+      9500,
+      { signal }
     );
 
     const parsed: { candidate: YouTubeCandidate; score: number }[] = [];
@@ -541,7 +646,7 @@ export async function searchStudioCandidatesWithYtDlp(
         if (!raw.id || !raw.title) continue;
         const channelTitle = raw.channel || raw.uploader || 'YouTube Music';
         const durationSec = typeof raw.duration === 'number' ? Math.round(raw.duration) : 0;
-        const score = scoreYouTubeStudioCandidate({
+        const legacyScore = scoreYouTubeStudioCandidate({
           targetArtist: artist,
           targetTitle: title,
           expectedDurationSec,
@@ -549,14 +654,25 @@ export async function searchStudioCandidatesWithYtDlp(
           candidateChannel: channelTitle,
           candidateDurationSec: durationSec,
         });
-        if (score >= 45) {
+        const newMatch = scoreCandidateMatch({
+          title: raw.title,
+          artistOrChannel: channelTitle,
+          durationSec,
+          targetArtist: artist,
+          targetTitle: title,
+          targetDurationSec: expectedDurationSec,
+          isOfficialTopic: channelTitle.toLowerCase().endsWith('- topic'),
+        });
+        const bestScore = Math.max(legacyScore, newMatch.rejected ? -100 : newMatch.score);
+        if (bestScore >= 38 && !newMatch.rejectReason?.startsWith('unwanted_')) {
           parsed.push({
-            score,
+            score: bestScore,
             candidate: {
               videoId: raw.id,
               title: raw.title,
               channelTitle,
               durationSec: durationSec || expectedDurationSec || 210,
+              score: bestScore,
               thumbnailUrl: raw.thumbnail,
             },
           });
@@ -631,7 +747,7 @@ export async function downloadAndCacheViaYtDlp(params: {
       const outputTemplate = path.join(CACHE_DIR, `${key}.%(ext)s`);
       const watchUrl = `https://www.youtube.com/watch?v=${targetVideoId}`;
 
-      await execYtDlpWithFallback(
+      await execYtDlpSingleShot(
         [
           '-f',
           'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
@@ -642,7 +758,7 @@ export async function downloadAndCacheViaYtDlp(params: {
           outputTemplate,
           watchUrl,
         ],
-        45000
+        35000
       );
 
       const files = await fsp.readdir(CACHE_DIR);
@@ -714,11 +830,13 @@ export async function downloadUrlToCacheViaYtDlp(params: {
       }
 
       const outputTemplate = path.join(CACHE_DIR, `${key}.%(ext)s`);
-      await execFileAsync(
+      const res = await runTrackedProcess(
         'yt-dlp',
         [
           '-f',
           'bestaudio[ext=mp3]/bestaudio[ext=m4a]/bestaudio',
+          '--socket-timeout',
+          '6',
           '--no-playlist',
           '--no-part',
           '--no-warnings',
@@ -726,12 +844,9 @@ export async function downloadUrlToCacheViaYtDlp(params: {
           outputTemplate,
           sourceUrl,
         ],
-        {
-          timeout: 35000,
-          maxBuffer: 8 * 1024 * 1024,
-          windowsHide: true,
-        }
+        { timeoutMs: 30000, maxBufferBytes: 8 * 1024 * 1024 }
       );
+      if (res.exitCode !== 0) return null;
 
       const files = await fsp.readdir(CACHE_DIR);
       const matchedFile = files.find((f) => f.startsWith(`${key}.`) && !f.endsWith('.part'));
@@ -778,25 +893,24 @@ export async function searchAndCacheSoundCloudViaYtDlp(
 
   try {
     const query = `${artist} - ${title}`.trim();
-    const { stdout } = await execFileAsync(
+    const res = await runTrackedProcess(
       'yt-dlp',
       [
         '--dump-json',
         '--skip-download',
+        '--socket-timeout',
+        '6',
         '--no-playlist',
         '--no-warnings',
         '--ignore-errors',
         `scsearch5:${query}`,
       ],
-      {
-        timeout: 15000,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-      }
+      { timeoutMs: 10000, maxBufferBytes: 8 * 1024 * 1024 }
     );
+    if (res.exitCode !== 0 && !res.stdout.trim()) return null;
 
     const scored: { item: YtDlpJsonItem; score: number }[] = [];
-    for (const line of stdout.split(/\r?\n/)) {
+    for (const line of res.stdout.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed.startsWith('{')) continue;
       try {
@@ -843,81 +957,100 @@ export async function resolveDirectStreamUrlWithYtDlp(params: {
   title: string;
   expectedDurationSec?: number;
   explicitVideoId?: string;
-}): Promise<{
-  directUrl: string;
-  videoId: string;
-  ytTitle: string;
-  durationSec: number;
-  mimeType: string;
-  boundedRange: boolean;
-  httpHeaders?: { userAgent?: string; referer?: string; origin?: string };
-} | null> {
-  if (!diagnostics.ytdlpInstalled) return null;
+  poToken?: string;
+  signal?: AbortSignal;
+}): Promise<YtDlpDirectStreamInfo | null> {
+  if (!diagnostics.ytdlpInstalled || params.signal?.aborted) return null;
 
-  const { artist, title, expectedDurationSec = 0, explicitVideoId } = params;
-  try {
-    let targetVideoId = explicitVideoId;
-    let targetTitle = `${artist} — ${title}`;
-    let targetDuration = expectedDurationSec > 45 ? expectedDurationSec : 210;
+  const { artist, title, expectedDurationSec = 0, explicitVideoId, poToken, signal } = params;
+  const cacheKey = explicitVideoId ? `vid:${explicitVideoId}` : `q:${normalizeTrackKey(artist, title)}`;
 
-    if (!targetVideoId) {
-      const candidates = await searchStudioCandidatesWithYtDlp(
-        artist,
-        title,
-        expectedDurationSec
-      );
-      if (candidates.length === 0) return null;
-      targetVideoId = candidates[0].videoId;
-      targetTitle = candidates[0].title;
-      targetDuration = candidates[0].durationSec || targetDuration;
-    }
-
-    if (!/^[A-Za-z0-9_-]{11}$/.test(targetVideoId)) return null;
-
-    const watchUrl = `https://www.youtube.com/watch?v=${targetVideoId}`;
-    const stdout = await execYtDlpWithFallback(
-      [
-        '--dump-single-json',
-        '-f',
-        'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
-        '--no-playlist',
-        '--no-warnings',
-        watchUrl,
-      ],
-      12000
-    );
-
-    const raw = JSON.parse(stdout.trim()) as YtDlpJsonItem;
-    const directUrl = raw.url || '';
-    if (!directUrl || !isSafeHttpUrl(directUrl)) return null;
-
-    const ext = raw.ext ? `.${raw.ext.toLowerCase()}` : '';
-    let mimeType = (ext && MIME_BY_EXT[ext]) || 'audio/mp4';
-    try {
-      const parsed = new URL(directUrl);
-      const mimeParam = parsed.searchParams.get('mime');
-      if (mimeParam) mimeType = decodeURIComponent(mimeParam).split(';')[0];
-    } catch {
-      // keep ext mime
-    }
-
-    const hdrs = raw.http_headers || {};
-    const userAgent = hdrs['User-Agent'] || hdrs['user-agent'];
-    const referer = hdrs.Referer || hdrs.referer;
-    const origin = hdrs.Origin || hdrs.origin;
-
-    return {
-      directUrl,
-      videoId: targetVideoId,
-      ytTitle: raw.title || targetTitle,
-      durationSec: typeof raw.duration === 'number' && raw.duration > 35 ? Math.round(raw.duration) : targetDuration,
-      mimeType,
-      boundedRange: isGoogleVideoUrl(directUrl),
-      httpHeaders: { userAgent, referer, origin },
-    };
-  } catch {
-    return null;
+  const cached = ytdlpDirectStreamCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < YTDLP_STREAM_CACHE_TTL_MS) {
+    return cached.data;
   }
+
+  const inflight = ytdlpDirectInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<YtDlpDirectStreamInfo | null> => {
+    try {
+      let targetVideoId = explicitVideoId;
+      let targetTitle = `${artist} — ${title}`;
+      let targetDuration = expectedDurationSec > 45 ? expectedDurationSec : 210;
+
+      if (!targetVideoId) {
+        const candidates = await searchStudioCandidatesWithYtDlp(
+          artist,
+          title,
+          expectedDurationSec,
+          signal
+        );
+        if (candidates.length === 0) return null;
+        targetVideoId = candidates[0].videoId;
+        targetTitle = candidates[0].title;
+        targetDuration = candidates[0].durationSec || targetDuration;
+      }
+
+      if (!/^[A-Za-z0-9_-]{11}$/.test(targetVideoId) || signal?.aborted) return null;
+
+      const watchUrl = `https://www.youtube.com/watch?v=${targetVideoId}`;
+      const stdout = await execYtDlpSingleShot(
+        [
+          '--dump-single-json',
+          '--skip-download',
+          '-f',
+          'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
+          '--no-playlist',
+          '--no-warnings',
+          watchUrl,
+        ],
+        8500,
+        { signal, poToken }
+      );
+
+      const raw = JSON.parse(stdout.trim()) as YtDlpJsonItem;
+      const directUrl = raw.url || '';
+      if (!directUrl || !isSafeHttpUrl(directUrl)) return null;
+
+      const ext = raw.ext ? `.${raw.ext.toLowerCase()}` : '';
+      let mimeType = (ext && MIME_BY_EXT[ext]) || 'audio/mp4';
+      try {
+        const parsed = new URL(directUrl);
+        const mimeParam = parsed.searchParams.get('mime');
+        if (mimeParam) mimeType = decodeURIComponent(mimeParam).split(';')[0];
+      } catch {
+        // keep ext mime
+      }
+
+      const hdrs = raw.http_headers || {};
+      const userAgent = hdrs['User-Agent'] || hdrs['user-agent'];
+      const referer = hdrs.Referer || hdrs.referer;
+      const origin = hdrs.Origin || hdrs.origin;
+
+      const info: YtDlpDirectStreamInfo = {
+        directUrl,
+        videoId: targetVideoId,
+        ytTitle: raw.title || targetTitle,
+        durationSec: typeof raw.duration === 'number' && raw.duration > 35 ? Math.round(raw.duration) : targetDuration,
+        mimeType,
+        boundedRange: isGoogleVideoUrl(directUrl),
+        bitrateKbps: typeof raw.abr === 'number' && raw.abr > 0 ? Math.round(raw.abr) : 128,
+        codec: (raw.acodec || (mimeType.includes('webm') ? 'OPUS' : 'AAC')).toUpperCase(),
+        httpHeaders: { userAgent, referer, origin },
+      };
+
+      ytdlpDirectStreamCache.set(cacheKey, { data: info, cachedAt: Date.now() });
+      return info;
+    } catch {
+      return null;
+    } finally {
+      ytdlpDirectInFlight.delete(cacheKey);
+    }
+  })();
+
+  ytdlpDirectInFlight.set(cacheKey, task);
+  return task;
 }
 
 export function triggerBackgroundCacheViaYtDlp(params: {

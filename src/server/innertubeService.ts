@@ -9,12 +9,22 @@ import {
   ClientBreaker,
   isGoogleVideoUrl,
   isNonMusicNoiseTrack,
-  normalizeTrackKey,
-  parseContentRangeHeader,
   parseNetscapeCookies,
   scoreYouTubeStudioCandidate,
   upgradeArtworkUrl,
 } from '../utils/playbackMath';
+import {
+  generateSearchQueries,
+  scoreCandidateMatch,
+  stripGenericArtistPlaceholder,
+} from '../utils/trackMatcher';
+import {
+  APP_DATA_DIR,
+  getEffectiveInvidiousInstances,
+  getEffectivePipedInstances,
+  getYoutubeCookiesFilePath,
+  instanceCircuitBreaker,
+} from './providersConfig';
 import { getYtDlpDiagnostics } from './ytdlpService';
 
 Log.setLevel(Log.Level.NONE);
@@ -22,13 +32,17 @@ Log.setLevel(Log.Level.NONE);
 // Required by youtubei.js v18+ in Node.js to decipher player n/sig parameters
 try {
   Platform.shim.eval = async (data, env) => {
-    if (data.output.includes('return process(')) {
-      return new Function(data.output)();
+    const fnBody = data.output || '';
+    if (fnBody.includes('return process(')) {
+      return new Function(fnBody)();
     }
     const properties: string[] = [];
     if (env.n) properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
     if (env.sig) properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
-    const code = `${data.output}\nreturn { ${properties.join(', ')} };`;
+    if (properties.length === 0) {
+      return new Function(fnBody)();
+    }
+    const code = `${fnBody}\nreturn { ${properties.join(', ')} };`;
     return new Function(code)();
   };
 } catch {
@@ -47,9 +61,11 @@ export interface RegisteredStream {
   durationSec?: number;
   boundedRange?: boolean;
   client?: string;
+  bitrateKbps?: number;
+  codec?: string;
 }
 
-const DATA_DIR = process.env.APP_DATA_DIR || path.resolve(process.cwd(), '.data');
+const DATA_DIR = APP_DATA_DIR;
 const STREAM_TTL_MS = 3.5 * 60 * 60 * 1000;
 const MAX_REGISTERED_STREAMS = 400;
 const streamRegistry = new Map<string, RegisteredStream>();
@@ -61,13 +77,35 @@ type InnerTubeClientType = Exclude<
 >;
 
 interface ClientConfig {
-  client: InnerTubeClientType;
+  client: string;
   userAgent: string;
   referer?: string;
   origin?: string;
 }
 
 const CLIENT_ORDER: ClientConfig[] = [
+  {
+    client: 'ANDROID_VR',
+    userAgent:
+      'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+  },
+  {
+    client: 'IOS',
+    userAgent: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)',
+  },
+  {
+    client: 'TV_EMBEDDED',
+    userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    referer: 'https://www.youtube.com/tv',
+    origin: 'https://www.youtube.com',
+  },
+  {
+    client: 'WEB_EMBEDDED',
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    referer: 'https://www.youtube.com/',
+    origin: 'https://www.youtube.com',
+  },
   {
     client: 'YTMUSIC',
     userAgent:
@@ -82,32 +120,15 @@ const CLIENT_ORDER: ClientConfig[] = [
     origin: 'https://www.youtube.com',
   },
   {
-    client: 'WEB_EMBEDDED',
-    userAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    referer: 'https://www.youtube.com/',
-    origin: 'https://www.youtube.com',
-  },
-  {
-    client: 'MWEB',
-    userAgent:
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
-    referer: 'https://m.youtube.com/',
-    origin: 'https://m.youtube.com',
-  },
-  {
     client: 'ANDROID',
     userAgent: 'com.google.android.youtube/19.29.37 (Linux; U; Android 14; en_US) gzip',
   },
-  {
-    client: 'IOS',
-    userAgent: 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)',
-  },
 ];
 
-const clientBreaker = new ClientBreaker(15_000, 30_000);
+const clientBreaker = new ClientBreaker(12_000, 25_000);
 
 let innertubePromise: Promise<Innertube | null> | null = null;
+let innertubeCreatedAt = 0;
 let innertubeReadyFlag = false;
 let lastYoutubeError = '';
 let configuredPoTokenUrl = (process.env.YOUTUBE_POT_URL || '').trim();
@@ -126,6 +147,13 @@ export function getPoTokenProviderUrl(): string {
   return configuredPoTokenUrl;
 }
 
+export function resetInnertubeSession(): void {
+  innertubePromise = null;
+  innertubeReadyFlag = false;
+  cachedCookieState = null;
+  clientBreaker.resetAll();
+}
+
 export function computeSapisidHash(
   sapisid: string,
   origin = 'https://www.youtube.com',
@@ -142,7 +170,9 @@ export function computeSapisidHash(
 
 function loadYouTubeCookieInfo(): { cookieHeader: string; sapisid: string } {
   const envRaw = (process.env.YOUTUBE_COOKIE || '').trim();
+  const managedCookiePath = getYoutubeCookiesFilePath();
   const candidates = [
+    ...(managedCookiePath ? [managedCookiePath] : []),
     path.join(DATA_DIR, 'cookies.txt'),
     path.join(process.cwd(), 'cookies.txt'),
   ];
@@ -210,7 +240,7 @@ function loadYouTubeCookieInfo(): { cookieHeader: string; sapisid: string } {
   return { cookieHeader, sapisid };
 }
 
-async function fetchOptionalPoToken(): Promise<{ token: string; visitorData?: string } | null> {
+export async function fetchOptionalPoToken(): Promise<{ token: string; visitorData?: string } | null> {
   const providerUrl = configuredPoTokenUrl.trim();
   if (!providerUrl || !isValidUpstreamStreamUrl(providerUrl)) return null;
 
@@ -277,7 +307,7 @@ function formatYoutubeFailure(status?: string, rawReason?: string): string {
     lower.includes('bot') ||
     lower.includes('confirm you’re not')
   ) {
-    return 'Bot check / Sign in (YouTube требует подтверждение для облачного IP)';
+    return 'Bot check / Sign in (загрузите cookies.txt в Настройках для облачного IP)';
   }
   if (lower.includes('403') || lower.includes('forbidden')) {
     return 'YouTube отклонил поток (HTTP 403)';
@@ -337,9 +367,15 @@ export function isInnertubeReady(): boolean {
 }
 
 export async function getInnertube(): Promise<Innertube | null> {
+  // Refresh player decipher session if older than 2.5 hours
+  if (innertubePromise && innertubeCreatedAt > 0 && Date.now() - innertubeCreatedAt > 2.5 * 60 * 60 * 1000) {
+    innertubePromise = null;
+  }
+
   if (!innertubePromise) {
     const { cookieHeader } = loadYouTubeCookieInfo();
     const cookie = cookieHeader || undefined;
+    innertubeCreatedAt = Date.now();
     innertubePromise = (async () => {
       try {
         const instance = await Innertube.create({
@@ -381,6 +417,8 @@ export function registerProxyStream(params: {
   durationSec?: number;
   boundedRange?: boolean;
   client?: string;
+  bitrateKbps?: number;
+  codec?: string;
 }): RegisteredStream | null {
   if (!isValidUpstreamStreamUrl(params.upstreamUrl)) return null;
 
@@ -409,6 +447,8 @@ export function registerProxyStream(params: {
     durationSec: params.durationSec,
     boundedRange: params.boundedRange ?? isGoogleVideoUrl(params.upstreamUrl),
     client: params.client,
+    bitrateKbps: params.bitrateKbps,
+    codec: params.codec,
   };
 
   streamRegistry.set(streamId, entry);
@@ -443,13 +483,15 @@ export function invalidateRegisteredProxyStream(streamId: string): void {
 export async function searchYouTubeMusicSongs(
   artist: string,
   title: string,
-  expectedDurationSec = 0
+  expectedDurationSec = 0,
+  signal?: AbortSignal
 ): Promise<YouTubeCandidate[]> {
   const yt = await getInnertube();
-  if (!yt) return [];
+  if (!yt || signal?.aborted) return [];
 
-  const query = `${artist} ${title}`.replace(/\s+/g, ' ').trim();
-  if (!query) return [];
+  const queries = generateSearchQueries({ artist, title });
+  const primaryQuery = queries[0] || `${artist} ${title}`.replace(/\s+/g, ' ').trim();
+  if (!primaryQuery) return [];
 
   const scored: { candidate: YouTubeCandidate; score: number }[] = [];
   const seenIds = new Set<string>();
@@ -466,7 +508,7 @@ export async function searchYouTubeMusicSongs(
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
     seenIds.add(videoId);
 
-    let score = scoreYouTubeStudioCandidate({
+    const legacyScore = scoreYouTubeStudioCandidate({
       targetArtist: artist,
       targetTitle: title,
       expectedDurationSec,
@@ -474,18 +516,26 @@ export async function searchYouTubeMusicSongs(
       candidateChannel: candChannel || artist,
       candidateDurationSec: durationSec,
     });
-    if (isSongShelf && score > 0) {
-      score += 12;
-    }
+    const newMatch = scoreCandidateMatch({
+      title: candTitle,
+      artistOrChannel: candChannel || artist,
+      durationSec,
+      targetArtist: artist,
+      targetTitle: title,
+      targetDurationSec: expectedDurationSec,
+      isOfficialTopic: (candChannel || '').toLowerCase().endsWith('- topic'),
+    });
 
-    if (score >= 40) {
+    const combinedScore = Math.max(legacyScore, newMatch.rejected ? -100 : newMatch.score) + (isSongShelf ? 12 : 0);
+    if (combinedScore >= 35 && !newMatch.rejectReason?.startsWith('unwanted_')) {
       scored.push({
-        score,
+        score: combinedScore,
         candidate: {
           videoId,
           title: candTitle,
           channelTitle: candChannel || 'YouTube Music',
           durationSec: durationSec || (expectedDurationSec > 35 ? expectedDurationSec : 210),
+          score: combinedScore,
           thumbnailUrl: thumb ? upgradeArtworkUrl(thumb) : undefined,
         },
       });
@@ -493,7 +543,11 @@ export async function searchYouTubeMusicSongs(
   };
 
   try {
-    const musicRes = await yt.music.search(query, { type: 'song' });
+    const musicRes = await withTimeout(
+      yt.music.search(primaryQuery, { type: 'song' }),
+      2600,
+      'ytm.search.songs'
+    );
     const shelves = [musicRes.songs, ...(musicRes.contents || [])].filter(Boolean);
     for (const shelf of shelves) {
       const items = (shelf as { contents?: unknown[] })?.contents || [];
@@ -522,12 +576,18 @@ export async function searchYouTubeMusicSongs(
       }
     }
   } catch {
-    // continue to general YouTube search fallback
+    // continue to regular YouTube search fallback
   }
 
-  if (scored.length === 0) {
+  // Always check regular YouTube videos if YTM songs has fewer than 2 strong candidates
+  if (!signal?.aborted && scored.length < 2) {
+    const fallbackQuery = queries[2] || queries[0] || `${artist} - ${title} audio`;
     try {
-      const ytSearch = await yt.search(`${artist} - ${title} audio`, { type: 'video' });
+      const ytSearch = await withTimeout(
+        yt.search(`${fallbackQuery} audio`, { type: 'video' }),
+        2600,
+        'yt.search.video'
+      );
       for (const rawItem of ytSearch.videos || []) {
         const item = rawItem as {
           id?: string;
@@ -563,6 +623,8 @@ interface MusicShelfItemLike {
   duration?: { seconds?: number };
   artists?: { name?: string }[];
   author?: string | { name?: string };
+  subtitle?: { text?: string; runs?: { text?: string }[] };
+  flex_columns?: { title?: { text?: string; runs?: { text?: string }[] } }[];
   album?: { name?: string };
   thumbnails?: { url?: string }[];
   thumbnail?: { url?: string }[];
@@ -576,15 +638,33 @@ function normalizeYtMusicItem(raw: MusicShelfItemLike): Track | null {
     typeof raw.title === 'string'
       ? raw.title
       : raw.title?.text || raw.title?.toString?.() || '';
-  const title = rawTitle.trim();
-  if (!title) return null;
+  const initialTitle = rawTitle.trim();
+  if (!initialTitle) return null;
 
   const authorText =
     typeof raw.author === 'string' ? raw.author : raw.author?.name || '';
-  const artist =
+  let flexArtist = '';
+  const flexCol1 = raw.flex_columns?.[1]?.title;
+  if (flexCol1) {
+    const rawFlex = flexCol1.runs?.[0]?.text || flexCol1.text || '';
+    const cleanedFlex = rawFlex.split('•')[0].trim();
+    if (cleanedFlex && !/^(song|трек|видео|video|\d+:\d+)/i.test(cleanedFlex)) {
+      flexArtist = cleanedFlex;
+    }
+  }
+  const subtitleArtist =
+    raw.subtitle?.runs?.[0]?.text?.split('•')[0]?.trim() ||
+    raw.subtitle?.text?.split('•')[0]?.trim() ||
+    '';
+  const rawArtist =
     raw.artists?.map((a) => a.name).filter(Boolean).join(', ') ||
     authorText ||
-    'Исполнитель';
+    flexArtist ||
+    subtitleArtist ||
+    '';
+  const resolvedIdentity = stripGenericArtistPlaceholder(rawArtist, initialTitle);
+  const title = resolvedIdentity.title || initialTitle;
+  const artist = resolvedIdentity.artist || 'Исполнитель';
 
   const explicitDuration = Boolean(raw.duration?.seconds && raw.duration.seconds > 0);
   if (
@@ -622,22 +702,24 @@ function normalizeYtMusicItem(raw: MusicShelfItemLike): Track | null {
 
 export async function searchYouTubeMusicCatalog(
   query: string,
-  limit = 16
+  limit = 16,
+  signal?: AbortSignal
 ): Promise<Track[]> {
   const clean = query.trim();
-  if (!clean) return [];
+  if (!clean || signal?.aborted) return [];
   const yt = await getInnertube();
-  if (!yt) return [];
+  if (!yt || signal?.aborted) return [];
+
+  const out: Track[] = [];
+  const seen = new Set<string>();
 
   try {
     const res = await withTimeout(
       yt.music.search(clean, { type: 'song' }),
-      4500,
+      2800,
       'ytm.search'
     );
     const shelves = [res.songs, ...(res.contents || [])].filter(Boolean);
-    const out: Track[] = [];
-    const seen = new Set<string>();
     for (const shelf of shelves) {
       const items = (shelf as { contents?: MusicShelfItemLike[] })?.contents || [];
       for (const item of items) {
@@ -648,10 +730,27 @@ export async function searchYouTubeMusicCatalog(
         if (out.length >= limit) return out;
       }
     }
-    return out;
   } catch {
-    return [];
+    // ignore and try general YT fallback if empty
   }
+
+  if (out.length === 0 && !signal?.aborted) {
+    try {
+      const ytRes = await withTimeout(yt.search(clean, { type: 'video' }), 2500, 'yt.search');
+      for (const v of ytRes.videos || []) {
+        const item = v as MusicShelfItemLike;
+        const track = normalizeYtMusicItem(item);
+        if (!track || seen.has(track.id)) continue;
+        seen.add(track.id);
+        out.push(track);
+        if (out.length >= limit) break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return out;
 }
 
 export async function getYouTubeMusicRadioTracks(
@@ -688,7 +787,7 @@ export async function getYouTubeMusicRadioTracks(
   try {
     const upNext = await withTimeout(
       yt.music.getUpNext(seedVideoId, true),
-      4500,
+      4000,
       'ytm.getUpNext'
     );
     collectFromList((upNext as { contents?: unknown[] })?.contents || []);
@@ -700,7 +799,7 @@ export async function getYouTubeMusicRadioTracks(
     try {
       const radioPl = await withTimeout(
         yt.music.getPlaylist(`RDAMVM${seedVideoId}`),
-        4500,
+        4000,
         'ytm.getRadioPlaylist'
       );
       collectFromList((radioPl as { items?: unknown[]; contents?: unknown[] })?.items || []);
@@ -720,7 +819,7 @@ export async function getYouTubeMusicCharts(limit = 24): Promise<Track[]> {
   if (!yt) return [];
 
   try {
-    const explore = await withTimeout(yt.music.getExplore(), 4500, 'ytm.getExplore');
+    const explore = await withTimeout(yt.music.getExplore(), 4000, 'ytm.getExplore');
     const out: Track[] = [];
     const seen = new Set<string>();
     const sections = (explore as { sections?: { contents?: MusicShelfItemLike[] }[] })?.sections || [];
@@ -753,24 +852,34 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
   }
 }
 
+/**
+ * Single fast reachability check (Range 0-16383) — eliminates the duplicate
+ * mid-file probe that previously doubled latency and tripped googlevideo rate limits.
+ */
 export async function verifyAudioChunkReachable(
   url: string,
-  headersIn?: { userAgent?: string; referer?: string; origin?: string }
+  headersIn?: { userAgent?: string; referer?: string; origin?: string },
+  signal?: AbortSignal
 ): Promise<{ ok: boolean; status: number }> {
   const headers: Record<string, string> = {
     'User-Agent':
       headersIn?.userAgent ||
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    Range: 'bytes=0-65535',
+    Range: 'bytes=0-16383',
   };
   if (headersIn?.referer) headers.Referer = headersIn.referer;
   if (headersIn?.origin) headers.Origin = headersIn.origin;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2400);
+  const onParentAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
 
   try {
     const res = await fetch(url, {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(1700),
+      signal: ctrl.signal,
     });
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const isMediaContent =
@@ -794,39 +903,12 @@ export async function verifyAudioChunkReachable(
     }
 
     const firstOk = (res.ok || res.status === 206) && isMediaContent && byteCount > 0;
-    if (!firstOk) {
-      return { ok: false, status: res.status };
-    }
-
-    // Dual-probe check for googlevideo CDN links to catch mid-stream 403 throttling upfront
-    if (isGoogleVideoUrl(url) && res.status === 206) {
-      const cr = parseContentRangeHeader(res.headers.get('content-range'));
-      if (cr?.total && cr.total >= 1_200_000) {
-        const probeStart = Math.min(1_048_576, Math.max(65_536, cr.total - 32_768));
-        const probeEnd = Math.min(cr.total - 1, probeStart + 16_383);
-        const probeHeaders: Record<string, string> = {
-          ...headers,
-          Range: `bytes=${probeStart}-${probeEnd}`,
-        };
-        try {
-          const secondRes = await fetch(url, {
-            method: 'GET',
-            headers: probeHeaders,
-            signal: AbortSignal.timeout(1500),
-          });
-          await secondRes.body?.cancel().catch(() => undefined);
-          if (!secondRes.ok && secondRes.status !== 206) {
-            return { ok: false, status: secondRes.status };
-          }
-        } catch {
-          return { ok: false, status: 0 };
-        }
-      }
-    }
-
-    return { ok: true, status: res.status };
+    return { ok: firstOk, status: res.status };
   } catch {
     return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -848,11 +930,15 @@ async function resolveWithSingleClient(
   videoId: string,
   cfg: ClientConfig,
   poToken: string | undefined,
-  excludedUrls: Set<string>
-): Promise<{ stream: RegisteredStream; errorReason?: string; failureKind?: 'bot_or_403' | 'network' | 'unplayable' }> {
+  excludedUrls: Set<string>,
+  signal?: AbortSignal
+): Promise<{ stream: RegisteredStream | null; errorReason?: string; failureKind?: 'bot_or_403' | 'network' | 'unplayable' }> {
+  if (signal?.aborted) {
+    return { stream: null, errorReason: 'Aborted', failureKind: 'network' };
+  }
   if (clientBreaker.isOpen(cfg.client)) {
     return {
-      stream: null as unknown as RegisteredStream,
+      stream: null,
       errorReason: `${cfg.client} cooldown`,
       failureKind: 'bot_or_403',
     };
@@ -861,12 +947,16 @@ async function resolveWithSingleClient(
   try {
     const info = await withTimeout(
       yt.getBasicInfo(videoId, {
-        client: cfg.client,
+        client: cfg.client as InnerTubeClientType,
         ...(poToken ? { po_token: poToken } : {}),
       }),
-      2600,
+      3200,
       `InnerTube ${cfg.client}`
     );
+
+    if (signal?.aborted) {
+      return { stream: null, errorReason: 'Aborted', failureKind: 'network' };
+    }
 
     const status = info.playability_status?.status;
     const reason = info.playability_status?.reason;
@@ -875,7 +965,7 @@ async function resolveWithSingleClient(
     if (status === 'LOGIN_REQUIRED' || combinedLower.includes('bot') || combinedLower.includes('sign in')) {
       clientBreaker.recordFailure(cfg.client, 'bot_or_403');
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason: formatYoutubeFailure(status, reason),
         failureKind: 'bot_or_403',
       };
@@ -887,9 +977,10 @@ async function resolveWithSingleClient(
       combinedLower.includes('unavailable') ||
       combinedLower.includes('unplayable')
     ) {
+      // Only break this specific client temporarily rather than permanently poisoning all clients
       clientBreaker.recordFailure(cfg.client, 'unplayable');
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason: formatYoutubeFailure(status, reason),
         failureKind: 'unplayable',
       };
@@ -899,7 +990,7 @@ async function resolveWithSingleClient(
     if (!streamingData) {
       clientBreaker.recordFailure(cfg.client, 'unplayable');
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason: formatYoutubeFailure(status, reason || 'нет streaming_data'),
         failureKind: 'unplayable',
       };
@@ -939,7 +1030,7 @@ async function resolveWithSingleClient(
     }
     if (!chosen) {
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason: 'Нет подходящего аудиоформата',
         failureKind: 'unplayable',
       };
@@ -947,23 +1038,27 @@ async function resolveWithSingleClient(
 
     let directUrl = chosen.url || '';
     if (!directUrl) {
-      directUrl = await withTimeout(chosen.decipher(yt.session.player), 2500, 'decipher');
+      directUrl = await withTimeout(chosen.decipher(yt.session.player), 2200, 'decipher');
     }
     directUrl = appendPoTokenIfMissing(directUrl, poToken);
 
     if (!directUrl || !isValidUpstreamStreamUrl(directUrl) || directUrl.includes('sabr=1') || excludedUrls.has(directUrl)) {
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason: 'Формат требует неподдерживаемых параметров SABR',
         failureKind: 'unplayable',
       };
     }
 
-    const check = await verifyAudioChunkReachable(directUrl, {
-      userAgent: cfg.userAgent,
-      referer: cfg.referer,
-      origin: cfg.origin,
-    });
+    const check = await verifyAudioChunkReachable(
+      directUrl,
+      {
+        userAgent: cfg.userAgent,
+        referer: cfg.referer,
+        origin: cfg.origin,
+      },
+      signal
+    );
     if (!check.ok) {
       if (check.status === 403 || check.status === 429) {
         clientBreaker.recordFailure(cfg.client, 'bot_or_403');
@@ -971,7 +1066,7 @@ async function resolveWithSingleClient(
         clientBreaker.recordFailure(cfg.client, 'network');
       }
       return {
-        stream: null as unknown as RegisteredStream,
+        stream: null,
         errorReason:
           check.status === 403
             ? 'YouTube отклонил поток (HTTP 403)'
@@ -984,6 +1079,8 @@ async function resolveWithSingleClient(
     const durationSec = chosen.approx_duration_ms
       ? Math.round(chosen.approx_duration_ms / 1000)
       : info.basic_info?.duration || 0;
+    const bitrateKbps = chosen.bitrate ? Math.round(chosen.bitrate / 1000) : 128;
+    const codec = mimeBase.includes('webm') ? 'OPUS' : 'AAC';
 
     const registered = registerProxyStream({
       upstreamUrl: directUrl,
@@ -995,6 +1092,8 @@ async function resolveWithSingleClient(
       durationSec,
       boundedRange: isGoogleVideoUrl(directUrl),
       client: cfg.client,
+      bitrateKbps,
+      codec,
     });
 
     if (registered) {
@@ -1002,13 +1101,16 @@ async function resolveWithSingleClient(
       return { stream: registered };
     }
     return {
-      stream: null as unknown as RegisteredStream,
+      stream: null,
       errorReason: 'Не удалось зарегистрировать поток',
       failureKind: 'network',
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const lower = msg.toLowerCase();
+    if (lower.includes('decipher') || lower.includes('signature') || lower.includes('eval')) {
+      innertubePromise = null; // Force fresh player decipher next call
+    }
     const kind: 'bot_or_403' | 'network' | 'unplayable' =
       lower.includes('unavailable') || lower.includes('unplayable')
         ? 'unplayable'
@@ -1017,32 +1119,41 @@ async function resolveWithSingleClient(
         : 'network';
     clientBreaker.recordFailure(cfg.client, kind);
     return {
-      stream: null as unknown as RegisteredStream,
+      stream: null,
       errorReason: formatYoutubeFailure(undefined, msg),
       failureKind: kind,
     };
   }
 }
 
-const PIPED_INSTANCES = [
-  'https://pipedapi.kavin.rocks',
-  'https://api.piped.private.coffee',
-];
-
-const INVIDIOUS_INSTANCES = [
-  'https://inv.nadeko.net',
-];
-
 async function resolveViaPipedOrInvidious(
   videoId: string,
-  excludedUrls: Set<string>
+  excludedUrls: Set<string>,
+  signal?: AbortSignal
 ): Promise<RegisteredStream | null> {
+  const pipedInstances = getEffectivePipedInstances().filter((u) => !instanceCircuitBreaker.isOpen(u));
+  const invidiousInstances = getEffectiveInvidiousInstances().filter((u) => !instanceCircuitBreaker.isOpen(u));
+
   const tryPiped = async (base: string): Promise<RegisteredStream | null> => {
+    if (signal?.aborted) return null;
     try {
-      const res = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
-        signal: AbortSignal.timeout(2200),
-      });
-      if (!res.ok) return null;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2400);
+      const onParent = () => ctrl.abort();
+      signal?.addEventListener('abort', onParent, { once: true });
+      let res: globalThis.Response;
+      try {
+        res = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+          signal: ctrl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onParent);
+      }
+      if (!res.ok) {
+        instanceCircuitBreaker.recordFailure(base, `HTTP ${res.status}`);
+        return null;
+      }
       const json = (await res.json()) as {
         duration?: number;
         audioStreams?: { url?: string; mimeType?: string; bitrate?: number }[];
@@ -1057,30 +1168,49 @@ async function resolveViaPipedOrInvidious(
         });
       for (const candidate of audioStreams.slice(0, 2)) {
         if (!candidate.url) continue;
-        const ok = await verifyAudioChunkReachable(candidate.url);
+        const ok = await verifyAudioChunkReachable(candidate.url, undefined, signal);
         if (ok.ok) {
+          instanceCircuitBreaker.recordSuccess(base);
+          const mime = (candidate.mimeType || 'audio/mp4').split(';')[0].trim();
           return registerProxyStream({
             upstreamUrl: candidate.url,
-            mimeType: (candidate.mimeType || 'audio/mp4').split(';')[0].trim(),
+            mimeType: mime,
             videoId,
             durationSec: json.duration || 0,
             boundedRange: isGoogleVideoUrl(candidate.url),
             client: 'PIPED',
+            bitrateKbps: candidate.bitrate ? Math.round(candidate.bitrate / 1000) : 128,
+            codec: mime.includes('webm') ? 'OPUS' : 'AAC',
           });
         }
       }
       return null;
     } catch {
+      if (!signal?.aborted) instanceCircuitBreaker.recordFailure(base, 'Timeout/Network');
       return null;
     }
   };
 
   const tryInvidious = async (base: string): Promise<RegisteredStream | null> => {
+    if (signal?.aborted) return null;
     try {
-      const res = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, {
-        signal: AbortSignal.timeout(2200),
-      });
-      if (!res.ok) return null;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2400);
+      const onParent = () => ctrl.abort();
+      signal?.addEventListener('abort', onParent, { once: true });
+      let res: globalThis.Response;
+      try {
+        res = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+          signal: ctrl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onParent);
+      }
+      if (!res.ok) {
+        instanceCircuitBreaker.recordFailure(base, `HTTP ${res.status}`);
+        return null;
+      }
       const json = (await res.json()) as {
         lengthSeconds?: number;
         adaptiveFormats?: { url?: string; type?: string; bitrate?: string }[];
@@ -1096,27 +1226,32 @@ async function resolveViaPipedOrInvidious(
         .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
       for (const candidate of formats.slice(0, 2)) {
         if (!candidate.url) continue;
-        const ok = await verifyAudioChunkReachable(candidate.url);
+        const ok = await verifyAudioChunkReachable(candidate.url, undefined, signal);
         if (ok.ok) {
+          instanceCircuitBreaker.recordSuccess(base);
+          const mime = (candidate.type || 'audio/mp4').split(';')[0].trim();
           return registerProxyStream({
             upstreamUrl: candidate.url,
-            mimeType: (candidate.type || 'audio/mp4').split(';')[0].trim(),
+            mimeType: mime,
             videoId,
             durationSec: json.lengthSeconds || 0,
             boundedRange: isGoogleVideoUrl(candidate.url),
             client: 'INVIDIOUS',
+            bitrateKbps: candidate.bitrate ? Math.round(Number(candidate.bitrate) / 1000) : 128,
+            codec: mime.includes('webm') ? 'OPUS' : 'AAC',
           });
         }
       }
       return null;
     } catch {
+      if (!signal?.aborted) instanceCircuitBreaker.recordFailure(base, 'Timeout/Network');
       return null;
     }
   };
 
   const tasks = [
-    ...PIPED_INSTANCES.map((base) => tryPiped(base)),
-    ...INVIDIOUS_INSTANCES.map((base) => tryInvidious(base)),
+    ...pipedInstances.slice(0, 3).map((base) => tryPiped(base)),
+    ...invidiousInstances.slice(0, 2).map((base) => tryInvidious(base)),
   ];
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1150,7 +1285,7 @@ async function resolveViaPipedOrInvidious(
       }
     }),
     new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), 2400);
+      timer = setTimeout(() => resolve(null), 2600);
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -1159,9 +1294,9 @@ async function resolveViaPipedOrInvidious(
 
 export async function resolveDirectStreamViaInnertube(
   videoId: string,
-  options?: { excludeUrls?: string[] }
+  options?: { excludeUrls?: string[]; signal?: AbortSignal }
 ): Promise<RegisteredStream | null> {
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || options?.signal?.aborted) return null;
 
   const excludedUrls = new Set(options?.excludeUrls || []);
   const cached = videoStreamCache.get(videoId);
@@ -1176,7 +1311,7 @@ export async function resolveDirectStreamViaInnertube(
   }
 
   const yt = await getInnertube();
-  if (!yt) {
+  if (!yt || options?.signal?.aborted) {
     setLastYoutubeError('Не удалось инициализировать youtubei.js');
     return null;
   }
@@ -1191,23 +1326,27 @@ export async function resolveDirectStreamViaInnertube(
   const primaryWave = clientsToTry.slice(0, 3);
   const secondaryWave = clientsToTry.slice(3);
 
-  const raceWave = async (wave: ClientConfig[]): Promise<{ winner: RegisteredStream | null; lastReason: string }> => {
-    if (wave.length === 0) return { winner: null, lastReason: '' };
+  const raceWave = async (wave: ClientConfig[]): Promise<{ winner: RegisteredStream | null; lastReason: string; sawBot: boolean }> => {
+    if (wave.length === 0 || options?.signal?.aborted) return { winner: null, lastReason: '', sawBot: false };
     let lastReason = '';
+    let botReason = '';
     return new Promise((resolve) => {
       let pending = wave.length;
       let resolved = false;
       for (const cfg of wave) {
-        void resolveWithSingleClient(yt, videoId, cfg, poToken, excludedUrls).then((outcome) => {
+        void resolveWithSingleClient(yt, videoId, cfg, poToken, excludedUrls, options?.signal).then((outcome) => {
           pending -= 1;
           if (!resolved && outcome.stream) {
             resolved = true;
-            resolve({ winner: outcome.stream, lastReason: '' });
+            resolve({ winner: outcome.stream, lastReason: '', sawBot: false });
             return;
+          }
+          if (outcome.failureKind === 'bot_or_403' && outcome.errorReason) {
+            botReason = outcome.errorReason;
           }
           if (outcome.errorReason) lastReason = outcome.errorReason;
           if (!resolved && pending <= 0) {
-            resolve({ winner: null, lastReason });
+            resolve({ winner: null, lastReason: botReason || lastReason, sawBot: Boolean(botReason) });
           }
         });
       }
@@ -1217,7 +1356,6 @@ export async function resolveDirectStreamViaInnertube(
   let lastReason = '';
   let winner: RegisteredStream | null = null;
 
-  // Staggered parallel race: launch primary wave immediately; launch secondary wave after 350ms if primary hasn't won yet
   if (secondaryWave.length === 0) {
     const first = await raceWave(primaryWave);
     winner = first.winner;
@@ -1231,30 +1369,19 @@ export async function resolveDirectStreamViaInnertube(
 
     if (earlyCheck.kind === 'done' && earlyCheck.res.winner) {
       winner = earlyCheck.res.winner;
-    } else {
+    } else if (!options?.signal?.aborted) {
       const secondaryPromise = raceWave(secondaryWave);
-      const raceFirstWinner = await new Promise<{ winner: RegisteredStream | null; lastReason: string }>((resolve) => {
-        let pending = 2;
-        let settled = false;
-        let combinedReason = '';
-        const onWave = (res: { winner: RegisteredStream | null; lastReason: string }) => {
-          pending -= 1;
-          if (!settled && res.winner) {
-            settled = true;
-            resolve({ winner: res.winner, lastReason: '' });
-            return;
-          }
-          if (res.lastReason) combinedReason = res.lastReason;
-          if (!settled && pending <= 0) {
-            settled = true;
-            resolve({ winner: null, lastReason: combinedReason });
-          }
-        };
-        void primaryPromise.then(onWave).catch(() => onWave({ winner: null, lastReason: '' }));
-        void secondaryPromise.then(onWave).catch(() => onWave({ winner: null, lastReason: '' }));
-      });
-      winner = raceFirstWinner.winner;
-      lastReason = raceFirstWinner.lastReason;
+      const [r1, r2] = await Promise.all([
+        primaryPromise.then((res) => {
+          if (res.winner && !winner) winner = res.winner;
+          return res;
+        }),
+        secondaryPromise.then((res) => {
+          if (res.winner && !winner) winner = res.winner;
+          return res;
+        }),
+      ]);
+      lastReason = r1.sawBot ? r1.lastReason : r2.sawBot ? r2.lastReason : r2.lastReason || r1.lastReason;
     }
   }
 
@@ -1264,10 +1391,12 @@ export async function resolveDirectStreamViaInnertube(
   }
 
   // Piped / Invidious keyless fallback
-  const externalFallback = await resolveViaPipedOrInvidious(videoId, excludedUrls);
-  if (externalFallback) {
-    lastYoutubeError = '';
-    return externalFallback;
+  if (!options?.signal?.aborted) {
+    const externalFallback = await resolveViaPipedOrInvidious(videoId, excludedUrls, options?.signal);
+    if (externalFallback) {
+      lastYoutubeError = '';
+      return externalFallback;
+    }
   }
 
   const diag = getYtDlpDiagnostics();

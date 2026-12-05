@@ -71,3 +71,7 @@ export function resolveWheelTargetIndex(
   );
 }
 
+export function resolveWavePresetForShake<T extends { id: string }>(presets: readonly T[]): T | null {
+  if (presets.length === 0) return null;
+  return presets.find((p) => p.id === 'my-wave') || presets[0];
+}

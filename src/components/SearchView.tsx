@@ -7,7 +7,7 @@ import {
   SEARCH_PROMPT_CHIPS,
   SEED_CHART,
 } from '../data/seedCatalog';
-import { fetchChartsApi, searchMusicApi, searchPodcastsApi } from '../api/musicClient';
+import { fetchChartsApi, searchMusicStreamApi } from '../api/musicClient';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { formatCompactNumber } from '../utils/formatters';
@@ -41,6 +41,7 @@ export function SearchView() {
   const [idleTab, setIdleTab] = useState<IdleTab>('popular');
   const [searchTab, setSearchTab] = useState<SearchTab>('all');
   const [loading, setLoading] = useState(false);
+  const [enriching, setEnriching] = useState(false);
 
   const [results, setResults] = useState<{
     tracks: Track[];
@@ -53,6 +54,9 @@ export function SearchView() {
   const [chart, setChart] = useState<ChartEntry[]>(SEED_CHART);
   const [newReleases, setNewReleases] = useState<Album[]>(NEW_RELEASES_ALBUMS);
   const inputRef = useRef<HTMLInputElement>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const localTracksRef = useRef<Track[]>(localTracks);
+  localTracksRef.current = localTracks;
 
   useEffect(() => {
     fetchChartsApi().then((data) => {
@@ -72,39 +76,71 @@ export function SearchView() {
   }, []);
 
   useEffect(() => {
+    activeAbortRef.current?.abort();
     const trimmed = query.trim();
     if (!trimmed) {
       setResults({ tracks: [], artists: [], albums: [], playlists: [], podcasts: [] });
       setLoading(false);
+      setEnriching(false);
       return;
     }
 
-    setLoading(true);
-    const timer = window.setTimeout(async () => {
-      const [musicData, podcastShows] = await Promise.all([
-        searchMusicApi(trimmed),
-        searchPodcastsApi(trimmed),
-      ]);
-      const qLower = trimmed.toLowerCase();
-      const matchedLocal = localTracks.filter(
-        (t) =>
-          t.title.toLowerCase().includes(qLower) ||
-          t.artist.toLowerCase().includes(qLower) ||
-          (t.album || '').toLowerCase().includes(qLower)
-      );
-      setResults({
-        tracks: [...matchedLocal, ...musicData.tracks],
-        artists: musicData.artists,
-        albums: musicData.albums,
-        playlists: musicData.playlists,
-        podcasts: podcastShows,
-      });
-      setLoading(false);
-      void addSearchQuery(trimmed);
-    }, 300);
+    const qLower = trimmed.toLowerCase();
+    const matchedLocal = localTracksRef.current.filter(
+      (t) =>
+        t.title.toLowerCase().includes(qLower) ||
+        t.artist.toLowerCase().includes(qLower) ||
+        (t.album || '').toLowerCase().includes(qLower)
+    );
 
-    return () => window.clearTimeout(timer);
-  }, [query, localTracks]);
+    if (matchedLocal.length > 0) {
+      setResults((prev) => ({
+        ...prev,
+        tracks: matchedLocal,
+      }));
+    }
+
+    setLoading(matchedLocal.length === 0);
+    setEnriching(true);
+
+    const ctrl = new AbortController();
+    activeAbortRef.current = ctrl;
+
+    const timer = window.setTimeout(async () => {
+      if (ctrl.signal.aborted) return;
+      await searchMusicStreamApi(trimmed, {
+        signal: ctrl.signal,
+        onUpdate: (bundle) => {
+          if (ctrl.signal.aborted) return;
+          const seenIds = new Set(matchedLocal.map((t) => t.id));
+          const mergedTracks = [
+            ...matchedLocal,
+            ...(bundle.tracks || []).filter((t) => !seenIds.has(t.id)),
+          ];
+          setResults({
+            tracks: mergedTracks,
+            artists: bundle.artists || [],
+            albums: bundle.albums || [],
+            playlists: bundle.playlists || [],
+            podcasts: bundle.podcasts || [],
+          });
+          setLoading(false);
+          setEnriching(bundle.phase !== 'complete');
+        },
+      });
+
+      if (!ctrl.signal.aborted) {
+        setLoading(false);
+        setEnriching(false);
+        void addSearchQuery(trimmed);
+      }
+    }, 140);
+
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [query]);
 
   if (selectedAlbum || selectedArtist || selectedPlaylist || selectedGenre) {
     return <DetailViews />;
@@ -119,7 +155,8 @@ export function SearchView() {
         <Search className="w-5 h-5 text-zinc-400 absolute left-5 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           ref={inputRef}
-          type="search"
+          type="text"
+          role="searchbox"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Что вы чувствуете или ищете?"
@@ -182,6 +219,11 @@ export function SearchView() {
                 {tab.label}
               </button>
             ))}
+            {enriching && !loading && (
+              <span className="text-[11px] text-zinc-400 ml-1 animate-pulse">
+                Уточняем каталог...
+              </span>
+            )}
           </div>
 
           {loading ? (
@@ -217,6 +259,7 @@ export function SearchView() {
                         <MediaArtwork
                           src={art.pictureUrl}
                           alt={art.name}
+                          fallbackQuery={art.name}
                           className="w-full aspect-square mb-2 group-hover:scale-[1.03] transition-transform"
                           rounded="rounded-full"
                         />
@@ -241,6 +284,7 @@ export function SearchView() {
                         <MediaArtwork
                           src={alb.coverUrl}
                           alt={alb.title}
+                          fallbackQuery={`${alb.artist} ${alb.title}`}
                           className="w-full aspect-square mb-2 group-hover:scale-[1.02] transition-transform"
                           rounded="rounded-xl"
                         />
@@ -266,6 +310,7 @@ export function SearchView() {
                         <MediaArtwork
                           src={pl.coverUrl}
                           alt={pl.title}
+                          fallbackQuery={pl.title}
                           className="w-full aspect-square mb-2"
                           rounded="rounded-xl"
                         />
@@ -486,6 +531,7 @@ export function SearchView() {
                         <MediaArtwork
                           src={alb.coverUrl}
                           alt={alb.title}
+                          fallbackQuery={`${alb.artist} ${alb.title}`}
                           className="w-full aspect-square group-hover:scale-[1.02] transition-transform"
                           rounded="rounded-xl"
                         />

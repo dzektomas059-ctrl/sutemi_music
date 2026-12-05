@@ -20,11 +20,16 @@ import { useLibraryStore } from '../store/useLibraryStore';
 import { audioEngine } from '../audio/AudioEngine';
 import { fetchLyricsApi } from '../api/musicClient';
 import { findActiveLyricIndex, formatDuration } from '../utils/formatters';
+import {
+  computePlainLyricSeekSeconds,
+  computePointerSeekTarget,
+} from '../utils/playbackMath';
 import { extractPaletteFromTrack } from '../utils/coverArt';
 import { replenishWaveQueueIfNeeded } from '../utils/waveLoader';
 import type { LyricsResult } from '../types/music';
 import { AuraCanvas } from './AuraCanvas';
 import { MediaArtwork } from './MediaArtwork';
+import { isElectronDesktop } from '../utils/desktopWindow';
 
 export function FullscreenPlayer() {
   const isFullscreen = usePlayerStore((s) => s.isFullscreen);
@@ -57,6 +62,7 @@ export function FullscreenPlayer() {
   const [lyrics, setLyrics] = useState<LyricsResult>({ synced: [], plain: '', source: 'none' });
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement>(null);
+  const isDraggingSeekRef = useRef(false);
 
   useEffect(() => {
     if (!isFullscreen || !currentTrack) return;
@@ -89,14 +95,26 @@ export function FullscreenPlayer() {
     currentTrack.artist,
     currentTrack.palette
   );
-  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const effectiveDuration = duration > 0 ? duration : currentTrack.duration || 30;
+  const progressPct =
+    effectiveDuration > 0
+      ? Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100))
+      : 0;
+
+  const seekFromClientX = (clientX: number, el: HTMLDivElement) => {
+    const rect = el.getBoundingClientRect();
+    const target = computePointerSeekTarget(clientX, rect.left, rect.width, effectiveDuration);
+    audioEngine.seek(target.seconds);
+  };
+
+  const isDesktopApp = isElectronDesktop();
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Полноэкранный плеер и караоке"
-      className="fixed inset-0 z-50 bg-[#050507] flex flex-col overflow-hidden"
+      className={`fixed ${isDesktopApp ? 'top-9' : 'top-0'} left-0 right-0 bottom-0 z-50 bg-[#050507] flex flex-col overflow-hidden`}
     >
       <AuraCanvas colors={palette} intensity={auraIntensity} />
 
@@ -136,6 +154,7 @@ export function FullscreenPlayer() {
           <MediaArtwork
             src={currentTrack.coverUrl}
             alt={currentTrack.title}
+            fallbackQuery={`${currentTrack.artist} ${currentTrack.title}`}
             className="w-56 h-56 sm:w-72 sm:h-72 shadow-2xl mb-6"
             rounded="rounded-3xl"
             palette={palette}
@@ -150,12 +169,47 @@ export function FullscreenPlayer() {
           {/* Seek slider */}
           <div className="w-full mb-5">
             <div
-              onClick={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-                audioEngine.seek(ratio * (duration || 30));
+              role="slider"
+              tabIndex={0}
+              aria-label="Прогресс воспроизведения"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(effectiveDuration)}
+              aria-valuenow={Math.round(currentTime)}
+              onPointerDown={(e) => {
+                if (e.button !== 0 && e.pointerType === 'mouse') return;
+                isDraggingSeekRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                seekFromClientX(e.clientX, e.currentTarget);
               }}
-              className="w-full h-2 rounded-full bg-white/15 cursor-pointer overflow-hidden"
+              onPointerMove={(e) => {
+                if (isDraggingSeekRef.current) {
+                  seekFromClientX(e.clientX, e.currentTarget);
+                }
+              }}
+              onPointerUp={(e) => {
+                if (isDraggingSeekRef.current) {
+                  isDraggingSeekRef.current = false;
+                  seekFromClientX(e.clientX, e.currentTarget);
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }}
+              onPointerCancel={() => {
+                isDraggingSeekRef.current = false;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  audioEngine.seek(Math.min(effectiveDuration, currentTime + 5));
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  audioEngine.seek(Math.max(0, currentTime - 5));
+                }
+              }}
+              className="w-full h-2.5 rounded-full bg-white/15 cursor-pointer overflow-hidden touch-none"
             >
               <div
                 className="h-full bg-[#FFDB4D] rounded-full transition-all duration-100"
@@ -164,7 +218,7 @@ export function FullscreenPlayer() {
             </div>
             <div className="flex justify-between text-xs font-mono-tabular text-zinc-400 mt-1.5">
               <span>{formatDuration(currentTime)}</span>
-              <span>{formatDuration(duration)}</span>
+              <span>{formatDuration(effectiveDuration)}</span>
             </div>
           </div>
 
@@ -305,9 +359,26 @@ export function FullscreenPlayer() {
               })}
             </div>
           ) : lyrics.plain ? (
-            <pre className="whitespace-pre-wrap font-sans text-lg text-white/85 leading-relaxed">
-              {lyrics.plain}
-            </pre>
+            <div className="space-y-3">
+              {lyrics.plain
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .map((line, idx, allLines) => (
+                  <button
+                    key={`${idx}-${line.slice(0, 16)}`}
+                    type="button"
+                    onClick={() =>
+                      audioEngine.seek(
+                        computePlainLyricSeekSeconds(idx, allLines.length, effectiveDuration)
+                      )
+                    }
+                    className="block w-full text-left text-lg sm:text-xl font-semibold text-white/75 hover:text-[#FFDB4D] leading-relaxed transition-colors cursor-pointer"
+                  >
+                    {line}
+                  </button>
+                ))}
+            </div>
           ) : (
             <div className="h-full flex flex-col items-center justify-center text-center px-6">
               <Mic2 className="w-10 h-10 text-zinc-500 mb-3" />

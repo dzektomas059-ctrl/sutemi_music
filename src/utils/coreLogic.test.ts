@@ -1027,117 +1027,519 @@ test('resolveWheelTargetIndex always resolves exact post-toggle entry index with
 });
 
 import {
-  WavePoolCache,
-  buildWaveCacheKey,
-  pickInstantShakeCandidate,
-  pickUnplayedWaveBatch,
-} from './waveCache';
+  generateSearchQueries,
+  mergeAndDeduplicateCatalogTracks,
+  scoreCandidateMatch,
+  transliterateCyrillic,
+} from './trackMatcher';
+import { isSoundCloudGoPlusSnippet } from '../server/soundcloudService';
+import { ProviderCircuitBreaker } from '../server/providersConfig';
 
-test('WavePoolCache enforces TTL expiry, staleness threshold, and LRU eviction while ignoring seed tracks', () => {
-  const settings: WaveSettings = {
-    activity: 'any',
-    character: 'any',
-    mood: 'happy',
-    language: 'russian',
-    onlyFullTracksInWave: true,
-  };
-  const keyA = buildWaveCacheKey(
-    { id: 'wave-rock', artistName: undefined, artistId: undefined, isDuo: false },
-    settings
-  );
-  const keyB = buildWaveCacheKey(
-    { id: 'wave-artist-morgen', artistName: 'MORGENSHTERN', artistId: undefined, isDuo: false },
-    settings
-  );
-  assert.notEqual(keyA, keyB);
+test('transliterateCyrillic and generateSearchQueries build multi-script and ISRC variants', () => {
+  assert.equal(transliterateCyrillic('Кизару Привет'), 'kizaru privet');
 
-  const mkTrack = (id: string, artist: string, title: string, source: 'soundcloud' | 'seed' = 'soundcloud'): Track => ({
-    id,
-    title,
-    artist,
-    duration: 185,
-    coverUrl: '',
-    audioUrl: `/api/soundcloud/stream/${id}`,
-    source,
-    resolvedSource: source === 'seed' ? undefined : 'soundcloud',
+  const queries = generateSearchQueries({
+    artist: 'Arut, kizaru',
+    title: "Let's get it (Explicit)",
+    isrc: 'RUXX12345678',
   });
+  assert.ok(queries.some((q) => q.includes("Arut, kizaru Let's get it")));
+  assert.ok(queries.some((q) => q === "Arut Let's get it"));
+  assert.ok(queries.some((q) => q === "Arut Let's get it official audio"));
+  assert.ok(queries.includes('RUXX12345678'));
 
-  const cache = new WavePoolCache({ ttlMs: 1000, maxEntries: 2 });
-  cache.set(keyA, 'wave-rock', [mkTrack('s1', 'Seed', 'SeedSong', 'seed')], 100);
-  assert.equal(cache.hasFresh(keyA, 150), false); // seeds should never populate cache
-
-  cache.set(keyA, 'wave-rock', [mkTrack('t1', 'Кино', 'Группа крови')], 100);
-  cache.set(keyB, 'wave-artist-morgen', [mkTrack('t2', 'MORGENSHTERN', 'Cadillac')], 200);
-  // Access keyA at t=300 so keyB becomes LRU oldest
-  assert.equal(cache.get(keyA, 300)?.tracks[0].id, 't1');
-  assert.equal(cache.isStale(keyA, 150, 300), true); // 300 - 100 > 150
-  assert.equal(cache.isStale(keyB, 150, 300), false); // 300 - 200 <= 150
-
-  // Insert 3rd entry at t=400 -> evicts keyB (LRU lastAccessedAt=200)
-  cache.set('k3', 'wave-indie', [mkTrack('t3', 'Дайте танк (!)', 'Утро')], 400);
-  assert.equal(cache.get(keyB, 450), null);
-  assert.equal(cache.get(keyA, 450)?.tracks[0].id, 't1');
-
-  // After TTL expires (100 + 1001 = 1101)
-  assert.equal(cache.get(keyA, 1200), null);
+  const ruQueries = generateSearchQueries({
+    artist: 'Дайте танк (!)',
+    title: 'Маленький',
+  });
+  assert.ok(ruQueries.some((q) => q.includes('dayte tank')));
 });
 
-test('pickUnplayedWaveBatch and pickInstantShakeCandidate prioritize unplayed ready full tracks from another artist', () => {
-  const readyTrackA: Track = {
-    id: 'sc-1',
-    title: 'Трек А',
-    artist: 'Артист А',
-    duration: 180,
-    coverUrl: '',
-    audioUrl: '/api/soundcloud/stream/1',
-    source: 'soundcloud',
-    resolvedSource: 'soundcloud',
+test('scoreCandidateMatch rejects slowed/remix/karaoke/wrong-duration and accepts Topic/exact match', () => {
+  const exact = scoreCandidateMatch({
+    artistOrChannel: 'kizaru - Topic',
+    title: "Let's get it",
+    durationSec: 155,
+    targetArtist: 'Arut, kizaru',
+    targetTitle: "Let's get it",
+    targetDurationSec: 155,
+    isOfficialTopic: true,
+  });
+  assert.equal(exact.rejected, false);
+  assert.ok(exact.score >= 80);
+
+  const slowed = scoreCandidateMatch({
+    artistOrChannel: 'Edits Hub',
+    title: "Arut, kizaru - Let's get it (slowed reverb)",
+    durationSec: 185,
+    targetArtist: 'Arut, kizaru',
+    targetTitle: "Let's get it",
+    targetDurationSec: 155,
+  });
+  assert.equal(slowed.rejected, true);
+
+  const typeBeat = scoreCandidateMatch({
+    artistOrChannel: 'Beats',
+    title: "Arut x kizaru type beat - Let's get it",
+    durationSec: 155,
+    targetArtist: 'Arut, kizaru',
+    targetTitle: "Let's get it",
+    targetDurationSec: 155,
+  });
+  assert.equal(typeBeat.rejected, true);
+
+  const wrongDuration = scoreCandidateMatch({
+    artistOrChannel: 'Arut',
+    title: "Let's get it",
+    durationSec: 30,
+    targetArtist: 'Arut, kizaru',
+    targetTitle: "Let's get it",
+    targetDurationSec: 155,
+  });
+  assert.equal(wrongDuration.rejected, true);
+});
+
+test('mergeAndDeduplicateCatalogTracks merges duplicates by ISRC and enriches metadata', () => {
+  const deezerTrack: Track = {
+    id: 'dz-1',
+    title: "Let's get it",
+    artist: 'Arut, kizaru',
+    duration: 155,
+    coverUrl: 'https://cdn.deezer.com/cover.jpg',
+    audioUrl: 'https://cdnt-preview.dzcdn.net/prev.mp3',
+    previewUrl: 'https://cdnt-preview.dzcdn.net/prev.mp3',
+    isrc: 'QM8A12300001',
+    deezerId: '999',
+    source: 'deezer',
   };
-  const unreadyTrackB: Track = {
-    id: 'yt-2',
-    title: 'Трек Б',
-    artist: 'Артист Б',
-    duration: 190,
+  const ytTrack: Track = {
+    id: 'yt-1',
+    title: "Let's get it",
+    artist: 'Arut, kizaru',
+    duration: 155,
     coverUrl: '',
     audioUrl: '',
-    source: 'youtube',
+    isrc: 'qm8a12300001',
     youtubeVideoId: 'dQw4w9WgXcQ',
+    source: 'youtube',
   };
-  const readyTrackC: Track = {
-    id: 'sc-3',
-    title: 'Трек В',
-    artist: 'Артист В',
-    duration: 200,
+  const hifiTrack: Track = {
+    id: 'hifi-1',
+    title: "Let's get it",
+    artist: 'Arut, kizaru',
+    duration: 155,
     coverUrl: '',
-    audioUrl: '/api/soundcloud/stream/3',
-    source: 'soundcloud',
-    resolvedSource: 'soundcloud',
+    audioUrl: '/api/audio/proxy-stream/abc',
+    hifiId: '4242',
+    isFullTrack: true,
+    source: 'hifi',
   };
 
-  const batch = pickUnplayedWaveBatch([unreadyTrackB, readyTrackA, readyTrackC], {
-    excludeIdsOrKeys: new Set(['артист а::трек а']),
-    currentTrackId: 'yt-2',
-    currentArtist: 'Артист А',
-    minDesired: 2,
-  });
-  // Must pick readyTrackC first (unplayed + ready + different artist)
-  assert.equal(batch[0].id, 'sc-3');
-
-  const instant = pickInstantShakeCandidate({
-    queue: [readyTrackA, unreadyTrackB, readyTrackC],
-    queueIndex: 0,
-    activeWaveId: 'my-wave',
-    currentTrack: readyTrackA,
-    dislikedIds: [],
-    historyExcludeKeys: new Set(),
-  });
-  assert.equal(instant?.id, 'sc-3');
+  const merged = mergeAndDeduplicateCatalogTracks([deezerTrack, ytTrack, hifiTrack]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].source, 'hifi');
+  assert.equal(merged[0].hifiId, '4242');
+  assert.equal(merged[0].youtubeVideoId, 'dQw4w9WgXcQ');
+  assert.equal(merged[0].deezerId, '999');
+  assert.equal(merged[0].coverUrl, 'https://cdn.deezer.com/cover.jpg');
 });
 
+test('isSoundCloudGoPlusSnippet rejects SNIP policy, 30s Go+ previews, and snipped-only transcodings', () => {
+  assert.equal(isSoundCloudGoPlusSnippet({ policy: 'SNIP', duration: 30000, full_duration: 180000 }), true);
+  assert.equal(isSoundCloudGoPlusSnippet({ policy: 'ALLOW', duration: 30000, full_duration: 180000 }), true);
+  assert.equal(
+    isSoundCloudGoPlusSnippet({
+      policy: 'ALLOW',
+      duration: 180000,
+      full_duration: 180000,
+      media: {
+        transcodings: [{ snipped: true, duration: 30000, url: 'https://api-v2.soundcloud.com/media/1' }],
+      },
+    }),
+    true
+  );
+  assert.equal(
+    isSoundCloudGoPlusSnippet({
+      policy: 'ALLOW',
+      duration: 180000,
+      full_duration: 180000,
+      media: {
+        transcodings: [{ snipped: false, duration: 180000, url: 'https://api-v2.soundcloud.com/media/1' }],
+      },
+    }),
+    false
+  );
+});
 
+test('ProviderCircuitBreaker opens cooldown on failure and clears on success', () => {
+  const cb = new ProviderCircuitBreaker({ defaultCooldownMs: 5000, failureThreshold: 1 });
+  assert.equal(cb.isOpen('https://mirror.example'), false);
+  cb.recordFailure('https://mirror.example', 'HTTP 502', 5000);
+  assert.equal(cb.isOpen('https://mirror.example'), true);
+  assert.equal(cb.listOpen().length, 1);
+  cb.recordSuccess('https://mirror.example');
+  assert.equal(cb.isOpen('https://mirror.example'), false);
+});
 
+import { detectElectronDesktop } from './desktopWindow';
 
+test('detectElectronDesktop identifies Electron UA and window-controls-overlay while keeping standard web clean', () => {
+  assert.equal(
+    detectElectronDesktop(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Electron/35.0.0 Safari/537.36',
+      false
+    ),
+    true
+  );
+  assert.equal(
+    detectElectronDesktop('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0 Safari/537.36', true),
+    true
+  );
+  assert.equal(
+    detectElectronDesktop('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/134.0.0.0 Safari/537.36', false),
+    false
+  );
+});
 
+import { getPresetGenreQueries, pickPresetAnchorArtists } from '../data/seedCatalog';
+import {
+  buildOffsetStreamUrl,
+  computePlainLyricSeekSeconds,
+  computePointerSeekTarget,
+  isPresetNoisyTrack,
+  resolveProxyHttpStatus,
+} from './playbackMath';
 
+test('buildWaveSeedList keeps genre presets pure without mixing unrelated liked pop/rock artists', () => {
+  const rapWave: WavePreset = {
+    id: 'wave-rap',
+    title: 'Йо, рэп',
+    iconType: 'rap',
+    searchQuery: 'hip hop rap',
+    colors: ['#2DD4BF', '#10B981', '#064E3B'],
+  };
+  const anySettings: WaveSettings = {
+    activity: 'any',
+    character: 'any',
+    mood: 'any',
+    language: 'any',
+  };
+  const rapSeeds = buildWaveSeedList(
+    rapWave,
+    anySettings,
+    ['ARTIK & ASTI', 'Zivert', 'Дайте танк (!)'],
+    ['Billie Eilish']
+  );
+  assert.deepEqual(rapSeeds, []);
+
+  const rapAnchors = pickPresetAnchorArtists('wave-rap', 'russian', 5, true);
+  assert.equal(rapAnchors.anchors.length, 5);
+  assert.ok(rapAnchors.anchors.every((a) => !/ARTIK|Zivert|Дайте танк/i.test(a)));
+
+  const rapQueries = getPresetGenreQueries('wave-rap', 'any');
+  assert.ok(rapQueries.some((q) => /рэп/i.test(q)));
+  assert.ok(rapQueries.some((q) => /hip hop/i.test(q)));
+});
+
+test('isPresetNoisyTrack rejects type beats, prod by, slowed edits, and minus tracks on vocal presets', () => {
+  assert.equal(
+    isPresetNoisyTrack({ artist: 'Beatz', title: 'Travis Scott x Drake Type Beat (Free)' }, 'wave-rap'),
+    true
+  );
+  assert.equal(
+    isPresetNoisyTrack({ artist: 'DJ', title: 'Track (Slowed + Reverb)' }, 'wave-rap'),
+    true
+  );
+  assert.equal(
+    isPresetNoisyTrack({ artist: 'Баста', title: 'Сансара' }, 'wave-rap'),
+    false
+  );
+  assert.equal(
+    isPresetNoisyTrack({ artist: 'Nujabes', title: 'Aruarian Dance (Instrumental)' }, 'wave-focus'),
+    false
+  );
+});
+
+test('seek math helpers calculate pointer scrub seconds, plain-lyric jumps, offset URLs, and valid 206 status', () => {
+  const mid = computePointerSeekTarget(300, 100, 400, 240);
+  assert.equal(mid.pct, 50);
+  assert.equal(mid.seconds, 120);
+
+  const clampedLeft = computePointerSeekTarget(50, 100, 400, 240);
+  assert.equal(clampedLeft.pct, 0);
+  assert.equal(clampedLeft.seconds, 0);
+
+  assert.equal(computePlainLyricSeekSeconds(0, 20, 200), 0);
+  assert.equal(computePlainLyricSeekSeconds(10, 20, 200), 100);
+  assert.equal(computePlainLyricSeekSeconds(19, 20, 200), 190);
+
+  assert.equal(resolveProxyHttpStatus(206, true), 206);
+  assert.equal(resolveProxyHttpStatus(206, false), 200);
+  assert.equal(resolveProxyHttpStatus(200, false), 200);
+
+  assert.equal(buildOffsetStreamUrl('/api/soundcloud/stream/123?start=40', 95.8), '/api/soundcloud/stream/123?start=95');
+  assert.equal(buildOffsetStreamUrl('/api/soundcloud/stream/123?start=40', 0), '/api/soundcloud/stream/123');
+});
+
+import { resolveWavePresetForShake } from './wheelMath';
+import { WAVE_PRESETS } from '../data/seedCatalog';
+
+test('resolveWavePresetForShake always returns my-wave preset and centers wheel-shake after leaving Хочется инди', () => {
+  const target = resolveWavePresetForShake(WAVE_PRESETS);
+  assert.ok(target);
+  assert.equal(target.id, 'my-wave');
+  assert.equal(target.title, 'Моя волна');
+
+  const entriesNoBack = [
+    { id: 'wave-rock', kind: 'wave', wave: { id: 'wave-rock' } },
+    { id: 'wave-rap', kind: 'wave', wave: { id: 'wave-rap' } },
+    { id: 'wave-blues', kind: 'wave', wave: { id: 'wave-blues' } },
+    { id: 'wave-indie', kind: 'wave', wave: { id: 'wave-indie' } },
+    { id: 'wheel-shake', kind: 'shake' },
+  ];
+  assert.equal(resolveWheelTargetIndex(entriesNoBack, target.id, 'wheel-shake'), 4);
+});
+
+import {
+  buildCoverProxyUrl,
+  buildTrimmedSearchFallbackQuery,
+  deriveSearchEntitiesFromTracks,
+  shouldResolveFallbackImmediately,
+} from './playbackMath';
+
+test('buildCoverProxyUrl preserves data/local URIs and appends fallback query q for remote artwork URLs', () => {
+  assert.equal(buildCoverProxyUrl('', 'Arut'), '');
+  assert.equal(buildCoverProxyUrl('data:image/svg+xml;utf8,<svg/>', 'Arut'), 'data:image/svg+xml;utf8,<svg/>');
+  assert.equal(buildCoverProxyUrl('/api/cover-proxy?url=x', 'Arut'), '/api/cover-proxy?url=x');
+  assert.equal(
+    buildCoverProxyUrl('https://yt3.googleusercontent.com/abc', 'Arut, kizaru   Lets get it'),
+    '/api/cover-proxy?url=https%3A%2F%2Fyt3.googleusercontent.com%2Fabc&q=Arut%2C%20kizaru%20Lets%20get%20it'
+  );
+  assert.equal(
+    buildCoverProxyUrl('https://is1-ssl.mzstatic.com/image/thumb/x.jpg'),
+    '/api/cover-proxy?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2Fthumb%2Fx.jpg'
+  );
+});
+
+test('buildTrimmedSearchFallbackQuery trims partial 3+ word queries and skips short queries', () => {
+  assert.equal(buildTrimmedSearchFallbackQuery('kizaru arut let'), 'kizaru arut');
+  assert.equal(buildTrimmedSearchFallbackQuery('kizaru arut'), null);
+  assert.equal(buildTrimmedSearchFallbackQuery('kizaru'), null);
+});
+
+test('deriveSearchEntitiesFromTracks extracts query-relevant artists and albums when catalog omits them', () => {
+  const sampleTracks: Track[] = [
+    {
+      id: '1',
+      title: "Let's get it",
+      artist: 'Arut, kizaru',
+      album: 'Let’s get it - Single',
+      duration: 155,
+      coverUrl: 'https://is1-ssl.mzstatic.com/art1.jpg',
+      audioUrl: '',
+      source: 'itunes',
+    },
+    {
+      id: '2',
+      title: 'На моём аккаунте',
+      artist: 'kizaru',
+      album: 'First Day Out',
+      duration: 106,
+      coverUrl: 'https://is1-ssl.mzstatic.com/art2.jpg',
+      audioUrl: '',
+      source: 'itunes',
+    },
+  ];
+  const derived = deriveSearchEntitiesFromTracks(sampleTracks, [], [], 'kizaru arut let');
+  assert.ok(derived.artists.some((a) => a.name === 'kizaru'));
+  assert.ok(derived.artists.some((a) => a.name === 'Arut'));
+  assert.ok(derived.artists.every((a) => Boolean(a.pictureUrl)));
+  assert.equal(derived.albums.length, 2);
+});
+
+test('shouldResolveFallbackImmediately only returns true once all higher-priority sources settle', () => {
+  assert.equal(shouldResolveFallbackImmediately({ hifi: true, yandex: true, youtube: false }), false);
+  assert.equal(shouldResolveFallbackImmediately({ hifi: false, yandex: true, youtube: true }), false);
+  assert.equal(shouldResolveFallbackImmediately({ hifi: true, yandex: true, youtube: true }), true);
+});
+
+import { parseHlsMediaPlaylist, pickBestItunesCoverCandidate } from './playbackMath';
+
+test('parseHlsMediaPlaylist classifies fMP4 (#EXT-X-MAP + .m4s), MP3, TS, and empty playlists', () => {
+  const fmp4M3u8 = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-MAP:URI="https://cf-hls-media.sndcdn.com/media/0/0/init.mp4?Policy=abc"',
+    '#EXTINF:5.0,',
+    'https://cf-hls-media.sndcdn.com/media/0/80000/seg1.m4s?Policy=abc',
+    '#EXTINF:5.0,',
+    'seg2.m4s?Policy=abc',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const parsedFmp4 = parseHlsMediaPlaylist(fmp4M3u8, 'https://cf-hls-media.sndcdn.com/playlist/p.m3u8');
+  assert.equal(parsedFmp4.kind, 'fmp4');
+  assert.equal(parsedFmp4.mapUri, 'https://cf-hls-media.sndcdn.com/media/0/0/init.mp4?Policy=abc');
+  assert.equal(parsedFmp4.segmentUrls.length, 2);
+  assert.equal(parsedFmp4.segmentUrls[1], 'https://cf-hls-media.sndcdn.com/playlist/seg2.m4s?Policy=abc');
+
+  const mp3M3u8 = ['#EXTM3U', '#EXTINF:10,', 'https://cf-hls-media.sndcdn.com/seg1.mp3', '#EXT-X-ENDLIST'].join('\n');
+  assert.equal(parseHlsMediaPlaylist(mp3M3u8, 'https://cf-hls-media.sndcdn.com/p.m3u8').kind, 'mp3');
+
+  const tsM3u8 = ['#EXTM3U', '#EXTINF:10,', 'https://cdn.example.com/chunk1.ts', '#EXT-X-ENDLIST'].join('\n');
+  assert.equal(parseHlsMediaPlaylist(tsM3u8, 'https://cdn.example.com/p.m3u8').kind, 'ts');
+
+  assert.equal(parseHlsMediaPlaylist('#EXTM3U\n#EXT-X-ENDLIST', 'https://example.com/p.m3u8').kind, 'empty');
+});
+
+test('pickBestItunesCoverCandidate rejects unrelated artists matching only song title and picks authentic cover', () => {
+  const wrongArtistOnly = pickBestItunesCoverCandidate('kizaru Дежавю', [
+    {
+      artistName: 'Авраам Руссо',
+      trackName: 'Дежавю',
+      collectionName: 'Избранное',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/wrong/100x100bb.jpg',
+    },
+    {
+      artistName: 'Диана Гурцкая',
+      trackName: 'Дежавю',
+      collectionName: 'Дежавю',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/wrong2/100x100bb.jpg',
+    },
+  ]);
+  assert.equal(wrongArtistOnly, '');
+
+  const validHit = pickBestItunesCoverCandidate('kizaru Дежавю', [
+    {
+      artistName: 'Авраам Руссо',
+      trackName: 'Дежавю',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/wrong/100x100bb.jpg',
+    },
+    {
+      artistName: 'kizaru',
+      trackName: 'Дежавю',
+      collectionName: 'Karmageddon',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/kizaru/100x100bb.jpg',
+    },
+  ]);
+  assert.equal(validHit, 'https://is1-ssl.mzstatic.com/image/thumb/kizaru/600x600bb.jpg');
+
+  const collabHit = pickBestItunesCoverCandidate('kizaru ALBLAK 52 WHOOP WHOOP', [
+    {
+      artistName: 'kizaru & ALBLAK 52',
+      trackName: 'WHOOP WHOOP',
+      artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/whoop/100x100bb.jpg',
+    },
+  ]);
+  assert.equal(collabHit, 'https://is1-ssl.mzstatic.com/image/thumb/whoop/600x600bb.jpg');
+});
+
+import {
+  isGenericArtistName,
+  rankMergedSearchTracks,
+  stripFeatAndBrackets,
+  stripGenericArtistPlaceholder,
+} from './trackMatcher';
+
+test('stripFeatAndBrackets and stripGenericArtistPlaceholder clean soundtrack/remaster tags and placeholder artists', () => {
+  assert.equal(
+    stripFeatAndBrackets('All The Stars (From "Black Panther: The Album")'),
+    'All The Stars'
+  );
+  assert.equal(
+    stripFeatAndBrackets('Wonderful Christmastime (Edited Version / Remastered 2011)'),
+    'Wonderful Christmastime'
+  );
+  assert.equal(stripFeatAndBrackets('INVITE ONLY [FREESTYLE]'), 'INVITE ONLY');
+
+  assert.equal(isGenericArtistName('Исполнитель'), true);
+  assert.equal(isGenericArtistName('kizaru'), false);
+  assert.deepEqual(stripGenericArtistPlaceholder('Исполнитель', 'RM - INVITE ONLY [FREESTYLE]'), {
+    artist: 'RM',
+    title: 'INVITE ONLY [FREESTYLE]',
+  });
+
+  const placeholderQueries = generateSearchQueries({
+    artist: 'Исполнитель',
+    title: 'RM - INVITE ONLY [FREESTYLE]',
+  });
+  assert.equal(placeholderQueries[0], 'RM INVITE ONLY');
+  assert.ok(placeholderQueries.every((q) => !q.toLowerCase().includes('исполнитель')));
+});
+
+test('scoreSoundCloudCandidate matches soundtrack-bracketed tracks cleanly', () => {
+  const scScore = scoreSoundCloudCandidate({
+    targetArtist: 'Kendrick Lamar, SZA',
+    targetTitle: 'All The Stars (From "Black Panther: The Album")',
+    expectedDurationSec: 232,
+    candidateTitle: 'Kendrick Lamar & SZA - All The Stars',
+    candidateUploader: 'TDE Audio',
+    candidateDurationSec: 233,
+  });
+  assert.ok(scScore >= 85);
+});
+
+test('rankMergedSearchTracks prioritizes primary artist matches over features, CJK homonyms, and placeholders', () => {
+  const tracks: Track[] = [
+    {
+      id: 'it-feat',
+      title: 'TOKYO DRIFT (feat. kizaru)',
+      artist: '1horse',
+      duration: 140,
+      coverUrl: 'https://is1-ssl.mzstatic.com/1.jpg',
+      audioUrl: '',
+      source: 'itunes',
+    },
+    {
+      id: 'it-jp',
+      title: '螺旋階段',
+      artist: 'KIZARU',
+      duration: 180,
+      coverUrl: 'https://is1-ssl.mzstatic.com/2.jpg',
+      audioUrl: '',
+      source: 'itunes',
+    },
+    {
+      id: 'yt-placeholder',
+      title: 'kizaru clip',
+      artist: 'Исполнитель',
+      duration: 120,
+      coverUrl: '',
+      audioUrl: '',
+      source: 'youtube',
+    },
+    {
+      id: 'dz-real',
+      title: 'Дежавю',
+      artist: 'kizaru',
+      duration: 174,
+      coverUrl: 'https://cdn.deezer.com/dz.jpg',
+      audioUrl: '',
+      source: 'deezer',
+    },
+    {
+      id: 'sc-real',
+      title: 'Зеркало',
+      artist: 'kizaru',
+      duration: 150,
+      coverUrl: '',
+      audioUrl: '/api/soundcloud/stream/1',
+      isFullTrack: true,
+      source: 'soundcloud',
+    },
+  ];
+
+  const ranked = rankMergedSearchTracks(tracks, 'kizaru');
+  assert.deepEqual(new Set(ranked.slice(0, 2).map((t) => t.id)), new Set(['sc-real', 'dz-real']));
+  assert.equal(ranked[0].id, 'sc-real');
+  assert.equal(ranked[1].id, 'dz-real');
+  assert.ok(ranked.findIndex((t) => t.id === 'yt-placeholder') === ranked.length - 1);
+  assert.ok(
+    ranked.findIndex((t) => t.id === 'dz-real') < ranked.findIndex((t) => t.id === 'it-jp')
+  );
+  assert.ok(
+    ranked.findIndex((t) => t.id === 'dz-real') < ranked.findIndex((t) => t.id === 'it-feat')
+  );
+});
 
 

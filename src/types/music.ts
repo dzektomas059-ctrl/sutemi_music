@@ -1,31 +1,15 @@
-export type NavSection =
-  | 'search'
-  | 'wave'
-  | 'trends'
-  | 'concerts'
-  | 'podcasts'
-  | 'collection';
-
-export type CollectionTab =
-  | 'likes'
-  | 'playlists'
-  | 'albums'
-  | 'artists'
-  | 'history'
-  | 'local'
-  | 'concerts';
-
-export type RepeatMode = 'off' | 'all' | 'one';
-
 export type TrackSource =
-  | 'local'
-  | 'navidrome'
+  | 'deezer'
+  | 'itunes'
   | 'audius'
   | 'soundcloud'
   | 'jiosaavn'
   | 'youtube'
-  | 'deezer'
-  | 'itunes'
+  | 'hifi'
+  | 'yandex'
+  | 'spotify'
+  | 'local'
+  | 'navidrome'
   | 'podcast'
   | 'seed';
 
@@ -33,19 +17,31 @@ export type ResolvedPlaybackSource =
   | 'local'
   | 'cache'
   | 'navidrome'
-  | 'audius'
+  | 'hifi'
+  | 'yandex'
+  | 'youtube'
   | 'soundcloud'
   | 'jiosaavn'
-  | 'youtube'
+  | 'audius'
   | 'preview'
   | 'podcast'
   | 'none';
+
+export type ProviderDiagnosticStatus = 'ok' | 'fail' | 'skip' | 'timeout';
+
+export interface ProviderDiagnosticEntry {
+  provider: string;
+  status: ProviderDiagnosticStatus;
+  latencyMs: number;
+  reason?: string;
+}
 
 export interface YouTubeCandidate {
   videoId: string;
   title: string;
   channelTitle: string;
   durationSec: number;
+  score?: number;
   thumbnailUrl?: string;
 }
 
@@ -53,21 +49,34 @@ export interface Track {
   id: string;
   title: string;
   artist: string;
-  artistId?: string;
   album?: string;
   albumId?: string;
-  duration: number; // real track duration in seconds
+  artistId?: string;
+  duration: number; // seconds
   coverUrl: string;
+  coverUrlSmall?: string;
   audioUrl: string;
   previewUrl?: string;
   source: TrackSource;
   resolvedSource?: ResolvedPlaybackSource;
+  isFullTrack?: boolean;
   youtubeVideoId?: string;
   youtubeTitle?: string;
   youtubeCandidates?: YouTubeCandidate[];
   audiusId?: string;
   soundcloudId?: string;
+  soundcloudPermalink?: string;
   jiosaavnId?: string;
+  hifiId?: string;
+  yandexId?: string;
+  spotifyId?: string;
+  isrc?: string;
+  deezerId?: string;
+  appleId?: string;
+  bitrateKbps?: number;
+  codec?: string;
+  resolvedLatencyMs?: number;
+  providerDiagnostics?: ProviderDiagnosticEntry[];
   localServerId?: string;
   navidromeId?: string;
   cacheTrackKey?: string;
@@ -75,21 +84,26 @@ export interface Track {
   explicit?: boolean;
   genre?: string;
   year?: number;
+  palette?: [string, string, string];
+  synthSeed?: number;
+  isLocal?: boolean;
+  localFileId?: string;
   isPodcastEpisode?: boolean;
   podcastTitle?: string;
   episodeGuid?: string;
   description?: string;
-  bpm?: number;
-  palette?: [string, string, string];
-  synthSeed?: number;
+  likedAt?: number;
+  addedAt?: number;
 }
 
 export interface Artist {
   id: string;
   name: string;
   pictureUrl: string;
-  genre?: string;
   fansCount?: number;
+  nbFan?: number;
+  nbAlbum?: number;
+  source?: TrackSource;
   topTracks?: Track[];
   albums?: Album[];
   relatedArtists?: Artist[];
@@ -105,9 +119,32 @@ export interface Album {
   year?: number;
   genre?: string;
   tracksCount?: number;
-  tracks?: Track[];
+  nbTracks?: number;
   likesCount?: number;
+  source?: TrackSource;
+  tracks?: Track[];
 }
+
+export type WaveIconType =
+  | 'default'
+  | 'rock'
+  | 'rap'
+  | 'blues'
+  | 'indie'
+  | 'artist'
+  | 'special'
+  | 'happy'
+  | 'party'
+  | 'phonk'
+  | 'focus'
+  | 'duo'
+  | 'shake'
+  | 'back';
+
+export type WaveActivity = 'any' | 'energetic' | 'wake' | 'road' | 'work' | 'workout' | 'sleep';
+export type WaveCharacter = 'any' | 'favorite' | 'unfamiliar' | 'popular';
+export type WaveMood = 'any' | 'happy' | 'calm' | 'sad' | 'energetic';
+export type WaveLanguage = 'any' | 'russian' | 'foreign';
 
 export interface Playlist {
   id: string;
@@ -118,9 +155,57 @@ export interface Playlist {
   tracks?: Track[];
   createdAt: number;
   updatedAt: number;
+  nbTracks?: number;
+  creator?: string;
+  source?: TrackSource | 'user';
   isSystem?: boolean;
   likesCount?: number;
   badgeColor?: string;
+}
+
+export interface ChartEntry {
+  position: number;
+  delta: number;
+  track: Track;
+}
+
+export interface WavePreset {
+  id: string;
+  title: string;
+  subtitle?: string;
+  iconType: WaveIconType;
+  artistId?: string;
+  artistName?: string;
+  seedTrackTitle?: string;
+  searchQuery?: string;
+  colors: [string, string, string];
+  avatarUrl?: string;
+  isSpecial?: boolean;
+  isDuo?: boolean;
+}
+
+export interface WaveSettings {
+  activity: WaveActivity;
+  character: WaveCharacter;
+  mood: WaveMood;
+  language: WaveLanguage;
+  onlyFullTracksInWave?: boolean;
+}
+
+export interface WaveForTwoConfig {
+  firstLabel: string;
+  secondLabel: string;
+  firstQuery: string;
+  secondQuery: string;
+}
+
+export interface GenreHub {
+  id: string;
+  title: string;
+  subtitle: string;
+  query: string;
+  colors: [string, string];
+  category?: string;
 }
 
 export interface PodcastShow {
@@ -130,9 +215,9 @@ export interface PodcastShow {
   coverUrl: string;
   feedUrl: string;
   genre: string;
-  episodeCount?: number;
   description?: string;
   isAudiobook?: boolean;
+  episodeCount?: number;
 }
 
 export interface PodcastEpisode {
@@ -140,11 +225,11 @@ export interface PodcastEpisode {
   showId: string;
   showTitle: string;
   title: string;
+  description: string;
   audioUrl: string;
   coverUrl: string;
   duration: number;
   pubDate: string;
-  description: string;
 }
 
 export interface PodcastProgress {
@@ -163,12 +248,11 @@ export interface PodcastProgress {
 export interface ConcertEvent {
   id: string;
   artistName: string;
-  artistId?: string;
   title: string;
   city: string;
   venue: string;
   address: string;
-  date: string; // ISO YYYY-MM-DD
+  date: string;
   time: string;
   genre: string;
   priceFrom: number;
@@ -183,56 +267,43 @@ export interface ConcertBookmark {
   updatedAt: number;
 }
 
-export type WaveIconType =
-  | 'default'
-  | 'rock'
-  | 'rap'
-  | 'blues'
-  | 'indie'
-  | 'happy'
-  | 'phonk'
-  | 'focus'
-  | 'party'
-  | 'shake'
-  | 'back'
-  | 'artist'
-  | 'special'
-  | 'duo';
-
-export interface WavePreset {
-  id: string;
-  title: string;
-  subtitle?: string;
-  iconType: WaveIconType;
-  searchQuery: string;
-  colors: [string, string, string];
-  artistId?: string;
-  artistName?: string;
-  seedTrackTitle?: string;
-  avatarUrl?: string;
-  isSpecial?: boolean;
-  isDuo?: boolean;
+export interface LyricLine {
+  time: number;
+  text: string;
 }
 
-export type WaveActivity = 'any' | 'energetic' | 'wake' | 'road' | 'work' | 'workout' | 'sleep';
-export type WaveCharacter = 'any' | 'favorite' | 'unfamiliar' | 'popular';
-export type WaveMood = 'any' | 'happy' | 'calm' | 'sad' | 'energetic';
-export type WaveLanguage = 'any' | 'russian' | 'foreign';
-
-export interface WaveSettings {
-  activity: WaveActivity;
-  character: WaveCharacter;
-  mood: WaveMood;
-  language: WaveLanguage;
-  onlyFullTracksInWave?: boolean;
+export interface LyricsResult {
+  synced: LyricLine[];
+  plain: string;
+  source: 'LRCLIB' | 'lrclib' | 'fallback' | 'none' | string;
 }
 
-export interface WaveForTwoConfig {
-  firstLabel: string;
-  secondLabel: string;
-  firstQuery: string;
-  secondQuery: string;
+export interface ArtistBio {
+  name: string;
+  summary: string;
+  thumbnailUrl?: string;
+  wikiUrl?: string;
+  source: string;
 }
+
+export type RepeatMode = 'off' | 'all' | 'one';
+
+export type NavSection =
+  | 'search'
+  | 'wave'
+  | 'trends'
+  | 'concerts'
+  | 'podcasts'
+  | 'collection';
+
+export type CollectionTab =
+  | 'likes'
+  | 'playlists'
+  | 'albums'
+  | 'artists'
+  | 'local'
+  | 'history'
+  | 'concerts';
 
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
@@ -249,8 +320,8 @@ export type EqPresetName =
 export interface EqualizerSettings {
   enabled: boolean;
   preset: EqPresetName;
-  bands: number[]; // 10 values in dB [-12, 12]
-  crossfadeSeconds: number; // 0..12
+  bands: number[];
+  crossfadeSeconds: number;
   allowShortCrossfade?: boolean;
   normalizeVolume: boolean;
   preampDb: number;
@@ -258,10 +329,29 @@ export interface EqualizerSettings {
 
 export interface AppSettings {
   brandTitle: string;
-  auraIntensity: number; // 0.3..1.5
+  auraIntensity: number;
   showHotkeysHint: boolean;
   preferHighQualityStream: boolean;
-  enableYoutubeFallback?: boolean;
+  enableYoutubeFallback: boolean;
+  enablePreviewFallback: boolean;
+}
+
+export type BrowserCookiesSource =
+  | ''
+  | 'chrome'
+  | 'edge'
+  | 'firefox'
+  | 'brave'
+  | 'opera'
+  | 'chromium';
+
+export interface InstanceHealthResult {
+  type: 'hifi' | 'piped' | 'invidious';
+  url: string;
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  circuitOpenUntil?: number;
 }
 
 export interface SourcesStatus {
@@ -283,60 +373,19 @@ export interface SourcesStatus {
   audioCacheBytes: number;
   audioCacheMaxMb: number;
   installHint: string;
-  innertubeReady?: boolean;
+  innertubeReady: boolean;
   youtubeError?: string;
+  lastYtDlpError?: string;
   poTokenUrl?: string;
-}
-
-export interface LibrarySnapshot {
-  version: number;
-  updatedAt: number;
-  likedTracks: Track[];
-  dislikedIds: string[];
-  playlists: Playlist[];
-  savedAlbums: Album[];
-  savedArtists: Artist[];
-  history: HistoryEntry[];
-  podcastProgress: PodcastProgress[];
-  concertBookmarks: ConcertBookmark[];
-  searchHistory: string[];
-  waveSettings?: WaveSettings;
-  eqSettings?: EqualizerSettings;
-  appSettings?: AppSettings;
-}
-
-export interface LyricLine {
-  time: number; // seconds
-  text: string;
-}
-
-export interface LyricsResult {
-  synced: LyricLine[];
-  plain: string;
-  source: string;
-}
-
-export interface ArtistBio {
-  name: string;
-  summary: string;
-  thumbnailUrl?: string;
-  wikiUrl?: string;
-  source: string;
-}
-
-export interface ChartEntry {
-  position: number;
-  delta: number; // positive = up, negative = down, 0 = same
-  track: Track;
-}
-
-export interface GenreHub {
-  id: string;
-  title: string;
-  subtitle: string;
-  query: string;
-  colors: [string, string];
-  category: 'mood' | 'activity' | 'genre' | 'era';
+  youtubeHasCookies?: boolean;
+  cookiesFromBrowser?: BrowserCookiesSource;
+  youtubeBotBlocked?: boolean;
+  yandexMusicConfigured?: boolean;
+  spotifyConfigured?: boolean;
+  hifiInstances?: string[];
+  pipedInstances?: string[];
+  invidiousInstances?: string[];
+  circuitBreakers?: Array<{ key: string; openUntil: number; reason: string }>;
 }
 
 export interface HistoryEntry {
@@ -356,7 +405,7 @@ export interface LocalTrackRecord {
 }
 
 export interface BackupBundle {
-  version: number;
+  version: 1;
   exportedAt: string;
   likedTracks: Track[];
   dislikedIds: string[];
@@ -370,4 +419,31 @@ export interface BackupBundle {
   waveSettings: WaveSettings;
   eqSettings: EqualizerSettings;
   appSettings: AppSettings;
+}
+
+export interface LibrarySnapshot {
+  version: number;
+  updatedAt: number;
+  likedTracks: Track[];
+  dislikedIds: string[];
+  playlists: Playlist[];
+  savedAlbums: Album[];
+  savedArtists: Artist[];
+  history: HistoryEntry[];
+  podcastProgress: PodcastProgress[];
+  concertBookmarks: ConcertBookmark[];
+  searchHistory: string[];
+  waveSettings?: WaveSettings;
+  eqSettings?: EqualizerSettings;
+  appSettings?: AppSettings;
+}
+
+export interface SearchResultsBundle {
+  tracks: Track[];
+  artists: Artist[];
+  albums: Album[];
+  playlists: Playlist[];
+  podcasts?: PodcastShow[];
+  elapsedMs?: number;
+  phase?: 'fast' | 'complete';
 }

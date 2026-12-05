@@ -4,6 +4,7 @@ import { usePlayerStore } from '../store/usePlayerStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { formatDuration } from '../utils/formatters';
 import { MediaArtwork } from './MediaArtwork';
+import { isElectronDesktop } from '../utils/desktopWindow';
 
 export function QueueDrawer() {
   const isQueueOpen = usePlayerStore((s) => s.isQueueOpen);
@@ -26,10 +27,12 @@ export function QueueDrawer() {
     showToast(`Плейлист «${pl.title}» сохранён в Коллекцию`);
   };
 
+  const isDesktopApp = isElectronDesktop();
+
   return (
     <aside
       aria-label="Очередь воспроизведения"
-      className="fixed top-0 right-0 bottom-0 w-full max-w-[380px] z-50 bg-[#111114]/95 backdrop-blur-2xl border-l border-white/10 flex flex-col shadow-2xl"
+      className={`fixed ${isDesktopApp ? 'top-9' : 'top-0'} right-0 bottom-0 w-full max-w-[380px] z-[52] bg-[#111114]/95 backdrop-blur-2xl border-l border-white/10 flex flex-col shadow-2xl`}
     >
       <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08]">
         <div>
@@ -86,6 +89,7 @@ export function QueueDrawer() {
                 <MediaArtwork
                   src={track.coverUrl}
                   alt={track.title}
+                  fallbackQuery={`${track.artist} ${track.title}`}
                   className="w-10 h-10"
                   rounded="rounded-lg"
                   palette={track.palette}

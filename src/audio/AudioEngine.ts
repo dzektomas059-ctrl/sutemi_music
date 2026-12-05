@@ -1,5 +1,9 @@
 import { EQ_FREQUENCIES, type EqualizerSettings, type Track } from '../types/music';
-import { computeEffectiveCrossfade } from '../utils/playbackMath';
+import {
+  buildCoverProxyUrl,
+  buildOffsetStreamUrl,
+  computeEffectiveCrossfade,
+} from '../utils/playbackMath';
 
 interface EngineCallbacks {
   onTimeUpdate: (currentTime: number, duration: number) => void;
@@ -32,15 +36,19 @@ class WebAudioEngine {
   private deckAGain: GainNode | null = null;
   private deckBGain: GainNode | null = null;
   private activeDeck: 'A' | 'B' = 'A';
+  private deckTrackIds: { A: string | null; B: string | null } = { A: null, B: null };
 
   private currentTrack: Track | null = null;
   private currentAudioUrl = '';
   private crossfadeTriggeredForTrackId: string | null = null;
+  private pendingSeekSeconds: number | null = null;
+  private streamTimeOffset = 0;
   private isPlayingState = false;
   private volumeState = 0.8;
   private isMutedState = false;
   private playbackRateState = 1;
   private eqSettings: EqualizerSettings | null = null;
+  private errorReportedForAttempt = false;
 
   private callbacks: EngineCallbacks | null = null;
 
@@ -137,14 +145,75 @@ class WebAudioEngine {
     }
   }
 
+  private getEffectiveDeckDuration(audio: HTMLAudioElement): number {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      return this.streamTimeOffset > 0
+        ? Math.max(this.streamTimeOffset + audio.duration, this.currentTrack?.duration || 0)
+        : audio.duration;
+    }
+    return this.currentTrack?.duration || 30;
+  }
+
+  private isTimeSeekableNatively(audio: HTMLAudioElement, targetSec: number): boolean {
+    if (audio.readyState < 1 || !Number.isFinite(audio.duration) || audio.duration <= 0) {
+      return false;
+    }
+    const localTarget = targetSec - this.streamTimeOffset;
+    if (localTarget < 0) return false;
+    if (audio.seekable.length === 0) {
+      return !this.currentAudioUrl.startsWith('/api/soundcloud/stream/');
+    }
+    for (let i = 0; i < audio.seekable.length; i += 1) {
+      if (localTarget >= audio.seekable.start(i) - 0.5 && localTarget <= audio.seekable.end(i) + 0.5) {
+        return true;
+      }
+    }
+    // Live chunked streams report duration == Infinity or seekable.end == tiny buffer
+    return false;
+  }
+
+  private applyPendingSeekIfReady(audio: HTMLAudioElement, deckId: 'A' | 'B') {
+    if (this.activeDeck !== deckId || this.pendingSeekSeconds === null) return;
+    const target = this.pendingSeekSeconds;
+
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) {
+      if (target > 0 && this.currentAudioUrl.startsWith('/api/soundcloud/stream/') && this.streamTimeOffset === 0) {
+        this.pendingSeekSeconds = null;
+        this.seek(target);
+      }
+      return;
+    }
+
+    const localTarget = Math.min(Math.max(0, target - this.streamTimeOffset), audio.duration);
+    if (!this.isTimeSeekableNatively(audio, target) && this.currentAudioUrl.startsWith('/api/soundcloud/stream/')) {
+      this.pendingSeekSeconds = null;
+      this.seek(target);
+      return;
+    }
+    this.pendingSeekSeconds = null;
+    try {
+      audio.currentTime = localTarget;
+    } catch {
+      // ignore invalid state errors
+    }
+    const dur = this.getEffectiveDeckDuration(audio);
+    this.callbacks?.onTimeUpdate(Math.min(target, dur), dur);
+  }
+
   private attachDeckListeners(audio: HTMLAudioElement, deckId: 'A' | 'B') {
+    audio.addEventListener('loadedmetadata', () => {
+      this.applyPendingSeekIfReady(audio, deckId);
+    });
+
+    audio.addEventListener('canplay', () => {
+      this.applyPendingSeekIfReady(audio, deckId);
+    });
+
     audio.addEventListener('timeupdate', () => {
       if (this.activeDeck !== deckId) return;
-      const dur =
-        Number.isFinite(audio.duration) && audio.duration > 0
-          ? audio.duration
-          : this.currentTrack?.duration || 30;
-      this.callbacks?.onTimeUpdate(audio.currentTime, dur);
+      const dur = this.getEffectiveDeckDuration(audio);
+      const absTime = Math.min(this.streamTimeOffset + (audio.currentTime || 0), dur);
+      this.callbacks?.onTimeUpdate(absTime, dur);
 
       if (
         this.isPlayingState &&
@@ -158,7 +227,7 @@ class WebAudioEngine {
           dur,
           Boolean(this.eqSettings?.allowShortCrossfade)
         );
-        const remaining = dur - audio.currentTime;
+        const remaining = dur - absTime;
         if (effectiveCrossfade > 0.4 && remaining <= effectiveCrossfade && remaining > 0.2) {
           this.crossfadeTriggeredForTrackId = this.currentTrack.id;
           this.callbacks?.onCrossfadeNext?.();
@@ -172,9 +241,23 @@ class WebAudioEngine {
     });
 
     audio.addEventListener('error', () => {
-      if (this.activeDeck !== deckId || !this.isPlayingState || !audio.getAttribute('src')) return;
-      this.callbacks?.onStreamError?.(this.currentTrack);
+      if (
+        this.activeDeck !== deckId ||
+        !this.isPlayingState ||
+        !audio.getAttribute('src') ||
+        !this.currentTrack ||
+        this.deckTrackIds[deckId] !== this.currentTrack.id
+      ) {
+        return;
+      }
+      this.reportStreamErrorOnce(this.currentTrack);
     });
+  }
+
+  private reportStreamErrorOnce(track: Track | null) {
+    if (this.errorReportedForAttempt) return;
+    this.errorReportedForAttempt = true;
+    this.callbacks?.onStreamError?.(track);
   }
 
   private resolvePlayableUrl(track: Track): string {
@@ -189,17 +272,19 @@ class WebAudioEngine {
     return `/api/audio-proxy?url=${encodeURIComponent(track.audioUrl)}`;
   }
 
-  async loadAndPlay(
-    track: Track,
-    shouldPlay: boolean,
-    seekSeconds = 0,
-    options?: { immediateCut?: boolean }
-  ) {
+  async loadAndPlay(track: Track, shouldPlay: boolean, seekSeconds = 0) {
+    this.errorReportedForAttempt = false;
     const playableUrl = this.resolvePlayableUrl(track);
-    const isSameStream =
-      this.currentTrack?.id === track.id && this.currentAudioUrl === playableUrl;
+    const sameTrackId = this.currentTrack?.id === track.id;
+    const isSameStream = sameTrackId && this.currentAudioUrl === playableUrl;
     if (!isSameStream) {
       this.crossfadeTriggeredForTrackId = null;
+      this.streamTimeOffset = 0;
+    }
+    if (seekSeconds > 0) {
+      this.pendingSeekSeconds = seekSeconds;
+    } else if (!sameTrackId) {
+      this.pendingSeekSeconds = null;
     }
     this.currentTrack = track;
     this.currentAudioUrl = playableUrl;
@@ -212,7 +297,12 @@ class WebAudioEngine {
     if (isSameStream) {
       const activeEl = this.activeDeck === 'A' ? this.deckA : this.deckB;
       if (activeEl && activeEl.src) {
-        if (seekSeconds > 0) activeEl.currentTime = seekSeconds;
+        this.deckTrackIds[this.activeDeck] = track.id;
+        if (seekSeconds > 0) {
+          this.seek(seekSeconds);
+        } else if (this.pendingSeekSeconds !== null && activeEl.readyState >= 1) {
+          this.applyPendingSeekIfReady(activeEl, this.activeDeck);
+        }
         activeEl.playbackRate = this.playbackRateState;
         if (shouldPlay) {
           this.isPlayingState = true;
@@ -221,7 +311,7 @@ class WebAudioEngine {
           } catch (err) {
             const name = (err as { name?: string } | null)?.name;
             if (name !== 'AbortError') {
-              this.callbacks?.onStreamError?.(track);
+              this.reportStreamErrorOnce(track);
             }
           }
         } else {
@@ -235,12 +325,12 @@ class WebAudioEngine {
     if (!playableUrl) {
       this.isPlayingState = false;
       if (shouldPlay) {
-        this.callbacks?.onStreamError?.(track);
+        this.reportStreamErrorOnce(track);
       }
       return;
     }
 
-    const crossfadeSec = options?.immediateCut ? 0 : (this.eqSettings?.crossfadeSeconds ?? 0);
+    const crossfadeSec = this.eqSettings?.crossfadeSeconds ?? 0;
     const prevDeck = this.activeDeck;
     const nextDeck: 'A' | 'B' = prevDeck === 'A' ? 'B' : 'A';
     const nextEl = nextDeck === 'A' ? this.deckA : this.deckB;
@@ -254,19 +344,20 @@ class WebAudioEngine {
       prevEl && Number.isFinite(prevEl.duration) && prevEl.duration > 0
         ? prevEl.duration
         : track.duration || 0;
-    const effectiveCrossfade = options?.immediateCut
-      ? 0
-      : computeEffectiveCrossfade(
-          crossfadeSec,
-          prevDur,
-          Boolean(this.eqSettings?.allowShortCrossfade)
-        );
+    const effectiveCrossfade = computeEffectiveCrossfade(
+      crossfadeSec,
+      prevDur,
+      Boolean(this.eqSettings?.allowShortCrossfade)
+    );
 
     this.activeDeck = nextDeck;
+    this.deckTrackIds[nextDeck] = track.id;
     nextEl.src = playableUrl;
     nextEl.playbackRate = this.playbackRateState;
-    if (seekSeconds > 0) {
-      nextEl.currentTime = seekSeconds;
+    if (this.pendingSeekSeconds !== null && this.pendingSeekSeconds > 0) {
+      const target = this.pendingSeekSeconds;
+      const dur = track.duration || 30;
+      this.callbacks?.onTimeUpdate(Math.min(target, dur), dur);
     }
 
     if (this.ctx && nextGain && prevGain) {
@@ -300,7 +391,7 @@ class WebAudioEngine {
         // Ignore AbortError caused by rapid track switching / resolving
         const name = (err as { name?: string } | null)?.name;
         if (name !== 'AbortError') {
-          this.callbacks?.onStreamError?.(track);
+          this.reportStreamErrorOnce(track);
         }
       }
     } else {
@@ -319,6 +410,7 @@ class WebAudioEngine {
   }
 
   async resume() {
+    this.errorReportedForAttempt = false;
     this.ensureAudioGraph();
     this.isPlayingState = true;
     const el = this.activeDeck === 'A' ? this.deckA : this.deckB;
@@ -328,13 +420,13 @@ class WebAudioEngine {
       } catch (err) {
         const name = (err as { name?: string } | null)?.name;
         if (name !== 'AbortError') {
-          this.callbacks?.onStreamError?.(this.currentTrack);
+          this.reportStreamErrorOnce(this.currentTrack);
         }
       }
     } else if (this.currentTrack && this.currentTrack.audioUrl) {
       await this.loadAndPlay(this.currentTrack, true);
     } else if (this.currentTrack) {
-      this.callbacks?.onStreamError?.(this.currentTrack);
+      this.reportStreamErrorOnce(this.currentTrack);
     }
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
@@ -342,11 +434,51 @@ class WebAudioEngine {
   }
 
   seek(seconds: number) {
-    const clamped = Math.max(0, seconds);
     const el = this.activeDeck === 'A' ? this.deckA : this.deckB;
-    if (el && Number.isFinite(el.duration)) {
-      el.currentTime = Math.min(clamped, el.duration);
-      this.callbacks?.onTimeUpdate(el.currentTime, el.duration);
+    const fallbackDur = el ? this.getEffectiveDeckDuration(el) : this.currentTrack?.duration || 30;
+    const target = Math.min(Math.max(0, seconds), Math.max(0, fallbackDur));
+
+    // Always emit immediate UI position feedback so click/drag scrubbers stay responsive
+    this.callbacks?.onTimeUpdate(target, fallbackDur);
+
+    if (!el || !el.src || el.readyState === 0) {
+      this.pendingSeekSeconds = target;
+      return;
+    }
+
+    if (this.isTimeSeekableNatively(el, target)) {
+      this.pendingSeekSeconds = null;
+      const localTarget = Math.min(Math.max(0, target - this.streamTimeOffset), el.duration);
+      try {
+        el.currentTime = localTarget;
+      } catch {
+        this.pendingSeekSeconds = target;
+      }
+      return;
+    }
+
+    // Fallback when active stream is non-seekable live SoundCloud HLS (duration === Infinity or unbuffered seek)
+    if (this.currentAudioUrl.startsWith('/api/soundcloud/stream/')) {
+      const cleanBase = buildOffsetStreamUrl(this.currentAudioUrl, 0);
+      const startFloor = Math.floor(target);
+      this.pendingSeekSeconds = null;
+      this.streamTimeOffset = startFloor;
+      el.src = buildOffsetStreamUrl(cleanBase, startFloor);
+      el.playbackRate = this.playbackRateState;
+      if (this.isPlayingState) {
+        void el.play().catch(() => undefined);
+      }
+      return;
+    }
+
+    // Stream metadata not fully seekable yet: apply on next loadedmetadata/canplay
+    this.pendingSeekSeconds = target;
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      try {
+        el.currentTime = Math.min(target, el.duration);
+      } catch {
+        // defer until metadata settles
+      }
     }
   }
 
@@ -445,9 +577,7 @@ class WebAudioEngine {
     const rawCover = track.coverUrl || '';
     const coverSrc =
       rawCover && !rawCover.startsWith('data:image/svg')
-        ? /^https?:\/\//i.test(rawCover)
-          ? `/api/cover-proxy?url=${encodeURIComponent(rawCover)}`
-          : rawCover
+        ? buildCoverProxyUrl(rawCover, `${track.artist} ${track.title}`.trim())
         : '';
     const artwork = coverSrc
       ? [{ src: coverSrc, sizes: '512x512', type: 'image/jpeg' }]

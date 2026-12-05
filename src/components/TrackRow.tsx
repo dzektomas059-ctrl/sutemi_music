@@ -151,6 +151,7 @@ export function TrackRow({
         <MediaArtwork
           src={track.coverUrl}
           alt={track.title}
+          fallbackQuery={`${track.artist} ${track.title}`}
           className="w-11 h-11"
           rounded="rounded-lg"
           palette={track.palette}

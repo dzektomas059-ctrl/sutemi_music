@@ -20,9 +20,15 @@ import {
   getSourcesStatusApi,
   refreshSourceDiagnosticsApi,
   scanServerLocalMusicApi,
+  testInstancesApi,
   updateSourcesConfigApi,
+  updateYtDlpApi,
 } from '../api/musicClient';
-import type { SourcesStatus } from '../types/music';
+import type {
+  BrowserCookiesSource,
+  InstanceHealthResult,
+  SourcesStatus,
+} from '../types/music';
 
 const HOTKEYS = [
   { key: 'Space', desc: 'Воспроизведение / Пауза' },
@@ -55,26 +61,53 @@ export function SettingsModal() {
   const [navPassInput, setNavPassInput] = useState('');
   const [ytKeyInput, setYtKeyInput] = useState('');
   const [poTokenUrlInput, setPoTokenUrlInput] = useState('');
+  const [browserCookies, setBrowserCookies] = useState<BrowserCookiesSource>('');
+  const [yandexTokenInput, setYandexTokenInput] = useState('');
+  const [spotifyIdInput, setSpotifyIdInput] = useState('');
+  const [spotifySecretInput, setSpotifySecretInput] = useState('');
+  const [hifiInstancesInput, setHifiInstancesInput] = useState('');
+  const [pipedInstancesInput, setPipedInstancesInput] = useState('');
+  const [invidiousInstancesInput, setInvidiousInstancesInput] = useState('');
+  const [instanceHealth, setInstanceHealth] = useState<InstanceHealthResult[]>([]);
+  const [testingMirrors, setTestingMirrors] = useState(false);
+  const [updatingYtDlp, setUpdatingYtDlp] = useState(false);
+  const [ytDlpMsg, setYtDlpMsg] = useState('');
   const [cacheMaxMb, setCacheMaxMb] = useState(1536);
   const [savingSources, setSavingSources] = useState(false);
 
   const importInputRef = useRef<HTMLInputElement>(null);
+  const cookiesFileInputRef = useRef<HTMLInputElement>(null);
+
+  const applyStatusState = (st: SourcesStatus | null) => {
+    if (!st) return;
+    setStatus(st);
+    setLocalDirInput(st.localMusicDir || '');
+    setNavUrlInput(st.navidromeUrl || '');
+    setNavUserInput(st.navidromeUser || '');
+    setPoTokenUrlInput(st.poTokenUrl || '');
+    setBrowserCookies(st.cookiesFromBrowser || '');
+    setHifiInstancesInput((st.hifiInstances || []).join('\n'));
+    setPipedInstancesInput((st.pipedInstances || []).join('\n'));
+    setInvidiousInstancesInput((st.invidiousInstances || []).join('\n'));
+    setCacheMaxMb(st.audioCacheMaxMb || 1536);
+  };
 
   useEffect(() => {
     if (!isSettingsOpen) return;
     setBrandInput(appSettings.brandTitle);
+    setYtDlpMsg('');
     void getSourcesStatusApi().then((st) => {
-      if (!st) return;
-      setStatus(st);
-      setLocalDirInput(st.localMusicDir || '');
-      setNavUrlInput(st.navidromeUrl || '');
-      setNavUserInput(st.navidromeUser || '');
-      setPoTokenUrlInput(st.poTokenUrl || '');
-      setCacheMaxMb(st.audioCacheMaxMb || 1536);
+      applyStatusState(st);
     });
   }, [isSettingsOpen, appSettings.brandTitle]);
 
   if (!isSettingsOpen) return null;
+
+  const parseLines = (raw: string): string[] =>
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
 
   const handleExport = async () => {
     const json = await exportBackupJson();
@@ -102,6 +135,63 @@ export function SettingsModal() {
     }
   };
 
+  const handleUploadCookiesTxt = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSavingSources(true);
+    try {
+      const text = await file.text();
+      const res = await updateSourcesConfigApi({ cookiesTxtContent: text });
+      if (res.status) applyStatusState(res.status);
+      if (res.error) {
+        showToast(res.error);
+      } else {
+        showToast('Cookies для YouTube загружены');
+      }
+    } catch {
+      showToast('Не удалось прочитать файл cookies.txt');
+    } finally {
+      e.target.value = '';
+      setSavingSources(false);
+    }
+  };
+
+  const handleClearCookiesTxt = async () => {
+    setSavingSources(true);
+    try {
+      const res = await updateSourcesConfigApi({ clearYoutubeCookies: true });
+      if (res.status) applyStatusState(res.status);
+      showToast('Cookies YouTube удалены');
+    } finally {
+      setSavingSources(false);
+    }
+  };
+
+  const handleClearYandexToken = async () => {
+    setSavingSources(true);
+    try {
+      const res = await updateSourcesConfigApi({ clearYandexMusicToken: true });
+      if (res.status) applyStatusState(res.status);
+      setYandexTokenInput('');
+      showToast('Токен Яндекс Музыки удалён');
+    } finally {
+      setSavingSources(false);
+    }
+  };
+
+  const handleClearSpotifyCredentials = async () => {
+    setSavingSources(true);
+    try {
+      const res = await updateSourcesConfigApi({ clearSpotifyCredentials: true });
+      if (res.status) applyStatusState(res.status);
+      setSpotifyIdInput('');
+      setSpotifySecretInput('');
+      showToast('Ключи Spotify очищены');
+    } finally {
+      setSavingSources(false);
+    }
+  };
+
   const handleScanLocalDir = async () => {
     if (!localDirInput.trim()) {
       showToast('Укажите путь к папке с музыкой');
@@ -110,7 +200,7 @@ export function SettingsModal() {
     setSavingSources(true);
     try {
       const res = await scanServerLocalMusicApi(localDirInput.trim());
-      if (res.status) setStatus(res.status);
+      if (res.status) applyStatusState(res.status);
       if (res.error) {
         showToast(res.error);
       } else {
@@ -124,6 +214,9 @@ export function SettingsModal() {
   const handleSaveSources = async () => {
     setSavingSources(true);
     try {
+      const hifiList = parseLines(hifiInstancesInput);
+      const pipedList = parseLines(pipedInstancesInput);
+      const invidiousList = parseLines(invidiousInstancesInput);
       const res = await updateSourcesConfigApi({
         localMusicDir: localDirInput.trim(),
         navidromeUrl: navUrlInput.trim(),
@@ -131,14 +224,26 @@ export function SettingsModal() {
         ...(navPassInput ? { navidromePassword: navPassInput } : {}),
         ...(ytKeyInput.trim() ? { youtubeApiKey: ytKeyInput.trim() } : {}),
         poTokenUrl: poTokenUrlInput.trim(),
+        cookiesFromBrowser: browserCookies,
+        ...(yandexTokenInput.trim() ? { yandexMusicToken: yandexTokenInput.trim() } : {}),
+        ...(spotifyIdInput.trim() ? { spotifyClientId: spotifyIdInput.trim() } : {}),
+        ...(spotifySecretInput.trim()
+          ? { spotifyClientSecret: spotifySecretInput.trim() }
+          : {}),
+        ...(hifiList.length > 0 ? { hifiInstances: hifiList } : {}),
+        ...(pipedList.length > 0 ? { pipedInstances: pipedList } : {}),
+        ...(invidiousList.length > 0 ? { invidiousInstances: invidiousList } : {}),
         audioCacheMaxMb: cacheMaxMb,
       });
-      if (res.status) setStatus(res.status);
+      if (res.status) applyStatusState(res.status);
       if (res.error) {
         showToast(res.error);
       } else {
         setNavPassInput('');
         setYtKeyInput('');
+        setYandexTokenInput('');
+        setSpotifyIdInput('');
+        setSpotifySecretInput('');
         showToast('Настройки источников сохранены');
       }
     } finally {
@@ -150,10 +255,36 @@ export function SettingsModal() {
     setSavingSources(true);
     try {
       const next = await refreshSourceDiagnosticsApi();
-      if (next) setStatus(next);
+      if (next) applyStatusState(next);
       showToast('Диагностика окружения обновлена');
     } finally {
       setSavingSources(false);
+    }
+  };
+
+  const handleTestInstances = async () => {
+    setTestingMirrors(true);
+    try {
+      const res = await testInstancesApi();
+      setInstanceHealth(res.results || []);
+      if (res.status) applyStatusState(res.status);
+      const alive = (res.results || []).filter((r) => r.ok).length;
+      showToast(`Проверено зеркал: ${alive} / ${(res.results || []).length} доступны`);
+    } finally {
+      setTestingMirrors(false);
+    }
+  };
+
+  const handleUpdateYtDlp = async () => {
+    setUpdatingYtDlp(true);
+    setYtDlpMsg('');
+    try {
+      const res = await updateYtDlpApi();
+      if (res.status) applyStatusState(res.status);
+      setYtDlpMsg(res.output || (res.ok ? 'Обновление завершено' : 'Не удалось обновить yt-dlp'));
+      showToast(res.ok ? 'yt-dlp обновлён' : 'Не удалось обновить yt-dlp');
+    } finally {
+      setUpdatingYtDlp(false);
     }
   };
 
@@ -161,7 +292,7 @@ export function SettingsModal() {
     setSavingSources(true);
     try {
       const res = await clearAudioCacheApi();
-      if (res.status) setStatus(res.status);
+      if (res.status) applyStatusState(res.status);
       showToast(`Аудиокэш очищен (удалено файлов: ${res.cleared ?? 0})`);
     } finally {
       setSavingSources(false);
@@ -222,39 +353,60 @@ export function SettingsModal() {
               <HardDrive className="w-4 h-4 text-[#FFDB4D]" />
               <h3 className="text-sm font-bold text-white">Источники полных треков и yt-dlp</h3>
             </div>
-            <button
-              type="button"
-              disabled={savingSources}
-              onClick={handleRefreshDiagnostics}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-zinc-200 cursor-pointer"
-            >
-              <RefreshCw className={`w-3 h-3 ${savingSources ? 'animate-spin' : ''}`} />
-              <span>Проверить</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={updatingYtDlp || savingSources}
+                onClick={handleUpdateYtDlp}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 disabled:opacity-50 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${updatingYtDlp ? 'animate-spin' : ''}`} />
+                <span>Обновить yt-dlp</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingSources}
+                onClick={handleRefreshDiagnostics}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${savingSources ? 'animate-spin' : ''}`} />
+                <span>Проверить</span>
+              </button>
+            </div>
           </div>
 
-          {/* Built-in youtubei.js + optional binary diagnostics row */}
+          {ytDlpMsg && (
+            <div className="rounded-lg bg-black/40 border border-white/10 px-3 py-2 text-[11px] text-zinc-300 font-mono-tabular break-words">
+              {ytDlpMsg}
+            </div>
+          )}
+
+          {/* Built-in youtubei.js + bot-block diagnostics row */}
           <div
             className={`rounded-lg border p-2.5 flex items-center justify-between gap-2 text-xs ${
-              status?.youtubeError
+              status?.youtubeError || status?.youtubeBotBlocked
                 ? 'bg-amber-500/10 border-amber-400/25'
                 : 'bg-emerald-500/10 border-emerald-400/20'
             }`}
           >
             <div className="flex items-center gap-2 min-w-0">
-              {status?.youtubeError ? (
+              {status?.youtubeError || status?.youtubeBotBlocked ? (
                 <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
               ) : (
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
               )}
               <span
                 className={`font-semibold truncate ${
-                  status?.youtubeError ? 'text-amber-100' : 'text-emerald-100'
+                  status?.youtubeError || status?.youtubeBotBlocked
+                    ? 'text-amber-100'
+                    : 'text-emerald-100'
                 }`}
               >
-                {status?.youtubeError
-                  ? `YouTube Music: ${status.youtubeError} (активен SoundCloud / Audius / Превью)`
-                  : 'Встроенный движок YouTube Music (youtubei.js) активен — полные треки играют сразу без установки программ'}
+                {status?.youtubeBotBlocked
+                  ? 'YouTube запросил подтверждение / Cookies (работают HiFi FLAC, Piped, SoundCloud)'
+                  : status?.youtubeError
+                    ? `YouTube Music: ${status.youtubeError} (активен HiFi FLAC / SoundCloud / Piped)`
+                    : 'HiFi FLAC + YouTube Music (youtubei.js) + SoundCloud готовы к работе'}
               </span>
             </div>
           </div>
@@ -330,6 +482,246 @@ export function SettingsModal() {
             </div>
           )}
 
+          {/* YouTube Cookies & Browser auth for explicit / 18+ / Bot-check bypass */}
+          <div className="rounded-lg bg-black/35 border border-white/[0.06] p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-white">
+                  YouTube Cookies (для 18+ / Explicit и защиты от Bot-check)
+                </p>
+                <p className="text-[11px] text-zinc-400">
+                  {status?.youtubeHasCookies
+                    ? 'Файл youtube-cookies.txt загружен на сервер'
+                    : 'Файл cookies.txt не загружен'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={cookiesFileInputRef}
+                  type="file"
+                  accept=".txt,text/plain"
+                  onChange={handleUploadCookiesTxt}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={savingSources}
+                  onClick={() => cookiesFileInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Загрузить cookies.txt
+                </button>
+                {status?.youtubeHasCookies && (
+                  <button
+                    type="button"
+                    disabled={savingSources}
+                    onClick={handleClearCookiesTxt}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-200 cursor-pointer"
+                  >
+                    Очистить Cookies
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label
+                  htmlFor="browser-cookies-select"
+                  className="block text-[11px] text-zinc-400 mb-1"
+                >
+                  Cookies из браузера (yt-dlp --cookies-from-browser)
+                </label>
+                <select
+                  id="browser-cookies-select"
+                  value={browserCookies}
+                  onChange={(e) => setBrowserCookies(e.target.value as BrowserCookiesSource)}
+                  className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
+                >
+                  <option value="">Не использовать</option>
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Microsoft Edge</option>
+                  <option value="firefox">Firefox</option>
+                  <option value="brave">Brave</option>
+                  <option value="opera">Opera</option>
+                  <option value="chromium">Chromium</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="po-token-url-input"
+                  className="block text-[11px] text-zinc-400 mb-1"
+                >
+                  PO-Token сервер URL (опц., http://127.0.0.1:4416/get_pot)
+                </label>
+                <input
+                  id="po-token-url-input"
+                  type="text"
+                  value={poTokenUrlInput}
+                  onChange={(e) => setPoTokenUrlInput(e.target.value)}
+                  placeholder="http://127.0.0.1:4416/get_pot"
+                  aria-label="PO-Token сервер URL"
+                  className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Optional Yandex Music & Spotify Catalog Credentials */}
+          <div className="rounded-lg bg-black/35 border border-white/[0.06] p-3 space-y-2.5">
+            <p className="text-xs font-semibold text-white">
+              Интеграции Яндекс Музыки и каталога Spotify (опционально)
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={yandexTokenInput}
+                onChange={(e) => setYandexTokenInput(e.target.value)}
+                placeholder={
+                  status?.yandexMusicConfigured
+                    ? 'Яндекс Музыка OAuth-токен сохранён (обновить)'
+                    : 'OAuth-токен Яндекс Музыки (опц.)'
+                }
+                aria-label="OAuth-токен Яндекс Музыки"
+                className="flex-1 px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
+              />
+              {status?.yandexMusicConfigured && (
+                <button
+                  type="button"
+                  disabled={savingSources}
+                  onClick={handleClearYandexToken}
+                  className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-200 cursor-pointer shrink-0"
+                >
+                  Очистить
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={spotifyIdInput}
+                onChange={(e) => setSpotifyIdInput(e.target.value)}
+                placeholder={
+                  status?.spotifyConfigured
+                    ? 'Spotify Client ID сохранён (обновить)'
+                    : 'Spotify Client ID (опц.)'
+                }
+                aria-label="Spotify Client ID"
+                className="px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={spotifySecretInput}
+                  onChange={(e) => setSpotifySecretInput(e.target.value)}
+                  placeholder={
+                    status?.spotifyConfigured
+                      ? 'Spotify Client Secret сохранён'
+                      : 'Spotify Client Secret (опц.)'
+                  }
+                  aria-label="Spotify Client Secret"
+                  className="flex-1 px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
+                />
+                {status?.spotifyConfigured && (
+                  <button
+                    type="button"
+                    disabled={savingSources}
+                    onClick={handleClearSpotifyCredentials}
+                    className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-200 cursor-pointer shrink-0"
+                  >
+                    Очистить
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Mirrors (HiFi / Piped / Invidious) */}
+          <details className="rounded-lg bg-black/35 border border-white/[0.06] p-3">
+            <summary className="text-xs font-semibold text-zinc-200 cursor-pointer select-none flex items-center justify-between gap-2">
+              <span>Зеркала HiFi FLAC / Piped / Invidious (списки URL и проверка)</span>
+              <span className="text-[11px] text-zinc-400">
+                HiFi: {status?.hifiInstances?.length ?? 0} · Piped: {status?.pipedInstances?.length ?? 0} · Inv: {status?.invidiousInstances?.length ?? 0}
+              </span>
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">
+                  Зеркала HiFi (по одному URL в строке)
+                </label>
+                <textarea
+                  rows={3}
+                  value={hifiInstancesInput}
+                  onChange={(e) => setHifiInstancesInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-[11px] font-mono-tabular text-white focus:outline-none focus:border-[#FFDB4D]"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">
+                    Зеркала Piped (по одному URL)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={pipedInstancesInput}
+                    onChange={(e) => setPipedInstancesInput(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-[11px] font-mono-tabular text-white focus:outline-none focus:border-[#FFDB4D]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">
+                    Зеркала Invidious (по одному URL)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={invidiousInstancesInput}
+                    onChange={(e) => setInvidiousInstancesInput(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-[11px] font-mono-tabular text-white focus:outline-none focus:border-[#FFDB4D]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={testingMirrors}
+                  onClick={handleTestInstances}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingMirrors ? 'animate-spin' : ''}`} />
+                  <span>Проверить зеркала</span>
+                </button>
+                <span className="text-[11px] text-zinc-400">
+                  Изменения списков применяются кнопкой «Сохранить источники»
+                </span>
+              </div>
+
+              {instanceHealth.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                  {instanceHealth.map((item) => (
+                    <div
+                      key={`${item.type}-${item.url}`}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-[11px] ${
+                        item.ok
+                          ? 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
+                          : 'bg-rose-500/10 border-rose-400/25 text-rose-200'
+                      }`}
+                    >
+                      <span className="truncate font-mono-tabular">
+                        [{item.type}] {item.url.replace(/^https?:\/\//, '')}
+                      </span>
+                      <span className="shrink-0 font-mono-tabular text-[10px]">
+                        {item.ok ? `OK · ${item.latencyMs}мс` : item.error || 'FAIL'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
+
           {/* Disk LRU audio cache */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-white/[0.06]">
             <div>
@@ -337,7 +729,7 @@ export function SettingsModal() {
                 Дисковый LRU-кэш: {status?.audioCacheCount ?? 0} треков · {cacheMb} МБ
               </p>
               <p className="text-[11px] text-zinc-400">
-                Потоки M4A/WebM + автоматический pre-fetch следующего трека
+                Потоки FLAC/M4A/WebM + Tee-сохранение на диск при первом проигрывании
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -393,7 +785,7 @@ export function SettingsModal() {
             </div>
           </div>
 
-          {/* Navidrome / Subsonic & Optional YT Data API key */}
+          {/* Navidrome / Subsonic */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <input
               type="text"
@@ -421,22 +813,7 @@ export function SettingsModal() {
             />
           </div>
 
-          <div>
-            <label htmlFor="po-token-url-input" className="block text-xs font-semibold text-zinc-300 mb-1.5">
-              PO-Token сервер URL (опц., напр. http://127.0.0.1:4416/get_pot)
-            </label>
-            <input
-              id="po-token-url-input"
-              type="text"
-              value={poTokenUrlInput}
-              onChange={(e) => setPoTokenUrlInput(e.target.value)}
-              placeholder="http://127.0.0.1:4416/get_pot"
-              aria-label="PO-Token сервер URL"
-              className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/10 text-xs text-white focus:outline-none focus:border-[#FFDB4D]"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-2">
             <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -444,16 +821,28 @@ export function SettingsModal() {
                 onChange={(e) => updateAppSettings({ enableYoutubeFallback: e.target.checked })}
                 className="accent-[#FFDB4D] cursor-pointer"
               />
-              <span>Использовать YouTube Music (yt-dlp) для полных треков</span>
+              <span>Использовать YouTube Music (Innertube / Piped / yt-dlp) для полных треков</span>
             </label>
-            <button
-              type="button"
-              disabled={savingSources}
-              onClick={handleSaveSources}
-              className="px-4 py-1.5 rounded-lg bg-[#FFDB4D] hover:bg-[#ffe374] text-black text-xs font-bold cursor-pointer"
-            >
-              Сохранить источники
-            </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={appSettings.enablePreviewFallback !== false}
+                  onChange={(e) => updateAppSettings({ enablePreviewFallback: e.target.checked })}
+                  className="accent-[#FFDB4D] cursor-pointer"
+                />
+                <span>Подменять на 30с превью, если полный трек не найден</span>
+              </label>
+              <button
+                type="button"
+                disabled={savingSources}
+                onClick={handleSaveSources}
+                className="px-4 py-1.5 rounded-lg bg-[#FFDB4D] hover:bg-[#ffe374] text-black text-xs font-bold cursor-pointer"
+              >
+                Сохранить источники
+              </button>
+            </div>
           </div>
         </div>
 

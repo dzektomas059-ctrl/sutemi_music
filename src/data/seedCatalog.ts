@@ -157,20 +157,40 @@ export const WAVE_ANCHOR_ARTISTS: Record<string, WavePresetAnchorConfig> = {
     foreign: ['The Weeknd', 'Dua Lipa', 'Billie Eilish', 'Arctic Monkeys', 'Travis Scott'],
   },
   'wave-rock': {
-    russian: ['Дайте танк (!)', 'Кино', 'Земфира', 'Король и Шут', 'Три дня дождя', 'Мумий Тролль'],
-    foreign: ['Arctic Monkeys', 'Nirvana', 'Linkin Park', 'Radiohead', 'Muse', 'Queen'],
+    russian: ['Дайте танк (!)', 'Кино', 'Земфира', 'Король и Шут', 'Три дня дождя', 'Мумий Тролль', 'Порнофильмы', 'Би-2'],
+    foreign: ['Arctic Monkeys', 'Nirvana', 'Linkin Park', 'Radiohead', 'Muse', 'Queen', 'Deftones', 'Foo Fighters'],
   },
   'wave-rap': {
-    russian: ['Баста', 'Скриптонит', 'Oxxxymiron', 'MORGENSHTERN', 'Big Baby Tape', 'Miyagi & Andy Panda'],
-    foreign: ['Kendrick Lamar', 'Travis Scott', 'Drake', 'Eminem', 'A$AP Rocky', 'Ice Cube'],
+    russian: [
+      'Баста',
+      'Скриптонит',
+      'MORGENSHTERN',
+      'Big Baby Tape',
+      'kizaru',
+      'Miyagi & Andy Panda',
+      'Friendly Thug 52 NGG',
+      'Oxxxymiron',
+      'MACAN',
+      'Платина',
+    ],
+    foreign: [
+      'Travis Scott',
+      'Kendrick Lamar',
+      'Drake',
+      'A$AP Rocky',
+      'Playboi Carti',
+      'Eminem',
+      '21 Savage',
+      'Future',
+    ],
   },
   'wave-blues': {
     russian: ['Чиж & Co', 'Воскресение', 'Евгений Маргулис', 'Браво', "Billy's Band"],
     foreign: ['B.B. King', 'Gary Moore', 'Stevie Ray Vaughan', 'Eric Clapton', 'John Mayer', 'Beth Hart'],
   },
   'wave-indie': {
-    russian: ['Дайте танк (!)', 'Сироткин', 'Перемотка', 'Монеточка', 'Буерак', 'Комсомольск'],
-    foreign: ['Tame Impala', 'Mac DeMarco', 'Cigarettes After Sex', 'The Neighbourhood', 'Phoenix'],
+    russian: ['Дайте танк (!)', 'Сироткин', 'Перемотка', 'Монеточка', 'Буерак', 'Комсомольск', 'ssshhhiiittt!'],
+    foreign: ['Tame Impala', 'Mac DeMarco', 'Cigarettes After Sex', 'The Neighbourhood', 'Phoenix', 'Glass Animals'],
   },
   'wave-raspakovka': {
     russian: ['Toxi$', 'Дора', 'BEARWOLF', 'MONA', 'Ваня Дмитриенко', 'МАЯК Х'],
@@ -185,7 +205,7 @@ export const WAVE_ANCHOR_ARTISTS: Record<string, WavePresetAnchorConfig> = {
     foreign: ['David Guetta', 'Calvin Harris', 'Fred again..', 'Disclosure', 'Tiësto'],
   },
   'wave-phonk': {
-    russian: ['DVRST', 'LXST CXNTURY', 'Ghostface Playa', 'Shadowraze'],
+    russian: ['DVRST', 'LXST CXNTURY', 'Ghostface Playa', 'Shadowraze', 'zxcursed'],
     foreign: ['Kordhell', 'Pharmacist', 'Hensonn', 'MoonDeity', 'Playaphonk'],
     allowAudius: true,
   },
@@ -196,23 +216,82 @@ export const WAVE_ANCHOR_ARTISTS: Record<string, WavePresetAnchorConfig> = {
   },
 };
 
+export const WAVE_PRESET_QUERIES: Record<string, { russian: string[]; foreign: string[] }> = {
+  'wave-rock': {
+    russian: ['русский рок хиты', 'альтернативный рок'],
+    foreign: ['alternative rock hits', 'indie rock classics'],
+  },
+  'wave-rap': {
+    russian: ['русский рэп хиты', 'новый русский рэп'],
+    foreign: ['hip hop hits', 'trap rap hits'],
+  },
+  'wave-blues': {
+    russian: ['русский блюз рок', 'блюз гитара'],
+    foreign: ['blues rock guitar', 'classic soul blues'],
+  },
+  'wave-indie': {
+    russian: ['русский инди поп', 'инди рок'],
+    foreign: ['indie dream pop', 'indie alternative'],
+  },
+  'wave-happy': {
+    russian: ['весёлые русские хиты', 'летний русский поп'],
+    foreign: ['upbeat pop hits', 'feel good dance pop'],
+  },
+  'wave-party': {
+    russian: ['танцевальные русские хиты', 'клубный поп'],
+    foreign: ['club dance house hits', 'party electronic'],
+  },
+  'wave-phonk': {
+    russian: ['дрифт фонк', 'phonk house'],
+    foreign: ['drift phonk', 'brazilian phonk'],
+  },
+  'wave-focus': {
+    russian: ['инструментальная неоклассика', 'спокойный лоу-фай'],
+    foreign: ['lofi beats focus', 'ambient instrumental'],
+  },
+};
+
+export function getPresetGenreQueries(
+  waveId: string,
+  language: 'any' | 'russian' | 'foreign' = 'any',
+  fallbackQuery = ''
+): string[] {
+  const cfg = WAVE_PRESET_QUERIES[waveId];
+  if (!cfg) return fallbackQuery ? [fallbackQuery] : [];
+  if (language === 'russian') return [...cfg.russian];
+  if (language === 'foreign') return [...cfg.foreign];
+  return [cfg.russian[0], cfg.foreign[0]].filter(Boolean);
+}
+
+function shufflePool<T>(items: readonly T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export function pickPresetAnchorArtists(
   waveId: string,
   language: 'any' | 'russian' | 'foreign' = 'any',
-  count = 4
+  count = 4,
+  shuffle = false
 ): { anchors: string[]; allowAudius: boolean } {
   const cfg = WAVE_ANCHOR_ARTISTS[waveId] || WAVE_ANCHOR_ARTISTS['my-wave'];
+  const ruPool = shuffle ? shufflePool(cfg.russian) : cfg.russian;
+  const enPool = shuffle ? shufflePool(cfg.foreign) : cfg.foreign;
   let pool: string[];
   if (language === 'russian') {
-    pool = [...cfg.russian];
+    pool = [...ruPool];
   } else if (language === 'foreign') {
-    pool = [...cfg.foreign];
+    pool = [...enPool];
   } else {
     pool = [];
-    const maxLen = Math.max(cfg.russian.length, cfg.foreign.length);
+    const maxLen = Math.max(ruPool.length, enPool.length);
     for (let i = 0; i < maxLen; i += 1) {
-      if (cfg.russian[i]) pool.push(cfg.russian[i]);
-      if (cfg.foreign[i]) pool.push(cfg.foreign[i]);
+      if (ruPool[i]) pool.push(ruPool[i]);
+      if (enPool[i]) pool.push(enPool[i]);
     }
   }
   return {

@@ -22,14 +22,6 @@ import {
   getRotorWaveParams,
   shouldTriggerRotorRebatch,
 } from './rotorEngine';
-import {
-  WavePoolCache,
-  buildWaveCacheKey,
-  pickInstantShakeCandidate,
-  pickUnplayedWaveBatch,
-} from './waveCache';
-
-const wavePoolCache = new WavePoolCache({ ttlMs: 10 * 60 * 1000, maxEntries: 24 });
 
 export function buildWaveExcludeKeys(
   queue: readonly Track[],
@@ -85,60 +77,29 @@ export function isCurrentWaveRequest(requestId: number): boolean {
   return requestId === waveRequestSeq;
 }
 
-export function getCachedWaveTracks(
-  wave: WavePreset,
-  waveSettings: WaveSettings,
-  waveForTwo?: WaveForTwoConfig | null,
-  currentTrack?: Track | null
-): Track[] {
-  const key = buildWaveCacheKey(wave, waveSettings, waveForTwo);
-  const entry = wavePoolCache.get(key);
-  if (!entry || entry.tracks.length === 0) return [];
+const CLIENT_WAVE_CACHE_TTL_MS = 5 * 60 * 1000;
+const CLIENT_WAVE_CACHE_MAX = 24;
+const waveClientCache = new Map<string, { tracks: Track[]; cachedAt: number }>();
+const wavePrefetchInFlight = new Map<string, Promise<void>>();
 
-  const lib = useLibraryStore.getState();
-  const rotorSession = usePlayerStore.getState().rotorSession;
-  const { excludeSet } = buildWaveExcludeKeys([], lib.history, currentTrack ? [currentTrack] : []);
-  for (const dislikedKey of rotorSession.dislikedTrackKeys) {
-    excludeSet.add(dislikedKey);
+export function buildClientWaveCacheKey(
+  wave: Pick<WavePreset, 'id' | 'artistName'>,
+  waveSettings: WaveSettings
+): string {
+  return `${wave.id}:${(wave.artistName || '').toLowerCase()}:${waveSettings.language}:${waveSettings.mood}:${waveSettings.activity}:${waveSettings.character}`;
+}
+
+export function clearClientWaveCache(wave?: Pick<WavePreset, 'id' | 'artistName'>): void {
+  if (!wave) {
+    waveClientCache.clear();
+    return;
   }
-
-  return pickUnplayedWaveBatch(entry.tracks, {
-    excludeIdsOrKeys: excludeSet,
-    dislikedIds: lib.dislikedIds,
-    currentTrackId: currentTrack?.id,
-    currentArtist: currentTrack?.artist,
-    targetArtistName: wave.artistName,
-    minDesired: 6,
-  });
-}
-
-export function isWaveCacheStale(
-  wave: WavePreset,
-  waveSettings: WaveSettings,
-  waveForTwo?: WaveForTwoConfig | null,
-  staleMs = 90_000
-): boolean {
-  const key = buildWaveCacheKey(wave, waveSettings, waveForTwo);
-  return wavePoolCache.isStale(key, staleMs);
-}
-
-export function pickInstantShakeTrack(
-  wave: WavePreset,
-  currentTrack: Track | null,
-  queue: readonly Track[],
-  queueIndex: number
-): Track | null {
-  const lib = useLibraryStore.getState();
-  const { excludeSet } = buildWaveExcludeKeys([], lib.history);
-  return pickInstantShakeCandidate({
-    queue,
-    queueIndex,
-    poolEntries: wavePoolCache.getEntriesSnapshot(),
-    activeWaveId: wave.id,
-    currentTrack,
-    dislikedIds: lib.dislikedIds,
-    historyExcludeKeys: excludeSet,
-  });
+  const prefix = `${wave.id}:${(wave.artistName || '').toLowerCase()}:`;
+  for (const key of waveClientCache.keys()) {
+    if (key.startsWith(prefix)) {
+      waveClientCache.delete(key);
+    }
+  }
 }
 
 export async function fetchFilteredWaveBatch(params: {
@@ -161,6 +122,38 @@ export async function fetchFilteredWaveBatch(params: {
   const lib = useLibraryStore.getState();
   const rotorSession = usePlayerStore.getState().rotorSession;
   const rotorParams = getRotorWaveParams(rotorSession);
+
+  const cacheKey =
+    !wave.isDuo && !wave.isSpecial && wave.id !== 'my-wave'
+      ? buildClientWaveCacheKey(wave, waveSettings)
+      : '';
+
+  const { excludeParams, excludeSet } = buildWaveExcludeKeys(
+    extraExcludeTracks,
+    lib.history
+  );
+  for (const dislikedKey of rotorSession.dislikedTrackKeys) {
+    excludeSet.add(dislikedKey);
+  }
+
+  if (mode === 'shake' && cacheKey) {
+    waveClientCache.delete(cacheKey);
+  }
+
+  // Instant 0ms return for cached genre/artist presets (unless user explicitly shook the wave)
+  if (cacheKey && mode === 'mix') {
+    const cached = waveClientCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < CLIENT_WAVE_CACHE_TTL_MS) {
+      const filtered = filterWaveBatch(cached.tracks, {
+        dislikedIds: lib.dislikedIds,
+        excludeKeys: excludeSet,
+        minDesired: 12,
+      });
+      if (filtered.length >= 10) {
+        return prioritizeReadyWaveTracks(filtered, wave.artistName);
+      }
+    }
+  }
 
   const likedArtists = lib.likedTracks.map((t) => cleanSoundCloudArtist(t.artist) || t.artist);
   const historyArtists = lib.history
@@ -185,13 +178,6 @@ export async function fetchFilteredWaveBatch(params: {
   }
 
   const query = buildWaveQueryString(wave, waveSettings, likedArtists);
-  const { excludeParams, excludeSet } = buildWaveExcludeKeys(
-    extraExcludeTracks,
-    lib.history
-  );
-  for (const dislikedKey of rotorSession.dislikedTrackKeys) {
-    excludeSet.add(dislikedKey);
-  }
 
   const rawTracks = await fetchWaveTracksApi({
     query,
@@ -219,7 +205,7 @@ export async function fetchFilteredWaveBatch(params: {
   }
 
   let liveOnly = rawTracks.filter(isResolvableWaveTrack);
-  if (liveOnly.length === 0) {
+  if (liveOnly.length === 0 && wave.id === 'my-wave') {
     const charts = await fetchChartsApi();
     if (signal?.aborted) return [];
     liveOnly = charts.chart
@@ -228,6 +214,14 @@ export async function fetchFilteredWaveBatch(params: {
   }
 
   const sourcePool = liveOnly.length > 0 ? liveOnly : rawTracks;
+  if (cacheKey && liveOnly.length >= 8) {
+    if (waveClientCache.size >= CLIENT_WAVE_CACHE_MAX) {
+      const oldestKey = waveClientCache.keys().next().value;
+      if (oldestKey) waveClientCache.delete(oldestKey);
+    }
+    waveClientCache.set(cacheKey, { tracks: liveOnly, cachedAt: Date.now() });
+  }
+
   const filtered = filterWaveBatch(sourcePool, {
     dislikedIds: lib.dislikedIds,
     excludeKeys: excludeSet,
@@ -255,57 +249,49 @@ export async function fetchFilteredWaveBatch(params: {
     rotorAdapted.length > 0 ? rotorAdapted : filtered,
     wave.artistName
   );
-
-  // Cache live tracks by wave + settings so switching back or selecting wheel items is instant
-  const liveForCache = prioritized.filter((t) => t.source !== 'seed');
-  if (liveForCache.length > 0) {
-    const cacheKey = buildWaveCacheKey(wave, waveSettings, waveForTwo);
-    wavePoolCache.set(cacheKey, wave.id, liveForCache);
-  }
-
   return prioritized.length > 0 ? prioritized : SEED_TRACKS;
 }
 
-let inFlightPrewarm = false;
-
-export async function prewarmWheelWaves(
-  waves: readonly WavePreset[],
-  waveSettings: WaveSettings,
-  isCancelled?: () => boolean
-): Promise<void> {
-  if (inFlightPrewarm) return;
-  const targets = waves
-    .filter((w) => !w.isSpecial && !w.isDuo)
-    .slice(0, 7);
-  if (targets.length === 0) return;
-
-  inFlightPrewarm = true;
-  try {
-    for (let i = 0; i < targets.length; i += 2) {
-      if (isCancelled?.()) return;
-      const chunk = targets.slice(i, i + 2).filter((wave) => {
-        const key = buildWaveCacheKey(wave, waveSettings, null);
-        return !wavePoolCache.hasFresh(key);
-      });
-      if (chunk.length > 0) {
-        await Promise.all(
-          chunk.map((wave) =>
-            fetchFilteredWaveBatch({
-              wave,
-              waveSettings,
-              waveForTwo: null,
-              mode: 'mix',
-            }).catch(() => [])
-          )
-        );
-      }
-      if (i + 2 < targets.length && !isCancelled?.()) {
-        await new Promise((r) => setTimeout(r, 180));
-      }
-    }
-  } finally {
-    inFlightPrewarm = false;
+export async function prefetchWavePreset(wave: WavePreset): Promise<void> {
+  if (!wave || wave.isSpecial || wave.isDuo || wave.id === 'my-wave') return;
+  const waveSettings = usePlayerStore.getState().waveSettings;
+  const cacheKey = buildClientWaveCacheKey(wave, waveSettings);
+  const existing = waveClientCache.get(cacheKey);
+  if (existing && Date.now() - existing.cachedAt < CLIENT_WAVE_CACHE_TTL_MS) {
+    return;
   }
+  const inflight = wavePrefetchInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const job = (async () => {
+    try {
+      const query = buildWaveQueryString(wave, waveSettings, []);
+      const raw = await fetchWaveTracksApi({
+        query,
+        waveId: wave.id,
+        artistName: wave.artistName,
+        artistId: wave.artistId,
+        seedTrackTitle: wave.seedTrackTitle,
+        mode: 'mix',
+        waveSettings,
+      });
+      const liveOnly = raw.filter(isResolvableWaveTrack);
+      if (liveOnly.length >= 8) {
+        if (waveClientCache.size >= CLIENT_WAVE_CACHE_MAX) {
+          const oldestKey = waveClientCache.keys().next().value;
+          if (oldestKey) waveClientCache.delete(oldestKey);
+        }
+        waveClientCache.set(cacheKey, { tracks: liveOnly, cachedAt: Date.now() });
+      }
+    } catch {
+      // ignore non-critical background prefetch errors
+    } finally {
+      wavePrefetchInFlight.delete(cacheKey);
+    }
+  })();
+
+  wavePrefetchInFlight.set(cacheKey, job);
+  return job;
 }
 
 let inFlightReplenish: Promise<void> | null = null;

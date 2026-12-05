@@ -2,6 +2,7 @@ import type { Track } from '../types/music';
 import { extractPaletteFromTrack } from '../utils/coverArt';
 import { decryptDesEcbBase64 } from '../utils/desEcb';
 import { cleanSoundCloudArtist, extractPrimaryArtist, scoreTrackMatch } from '../utils/playbackMath';
+import { generateSearchQueries } from '../utils/trackMatcher';
 import { verifyAudioChunkReachable } from './innertubeService';
 
 const DES_KEY = '38346591';
@@ -125,13 +126,20 @@ function buildQualityCandidates(decryptedUrl: string, has320Flag: boolean): stri
   return Array.from(new Set(urls)).filter(isSafeSaavnUrl);
 }
 
-async function fetchJioSaavnSearchResults(query: string, limit = 10): Promise<JioSaavnSongRaw[]> {
+async function fetchJioSaavnSearchResults(
+  query: string,
+  limit = 10,
+  signal?: AbortSignal
+): Promise<JioSaavnSongRaw[]> {
   const cleanQuery = query.replace(/\s+/g, ' ').trim();
-  if (!cleanQuery) return [];
+  if (!cleanQuery || signal?.aborted) return [];
 
   const url = `https://www.jiosaavn.com/api.php?__call=search.getResults&q=${encodeURIComponent(
     cleanQuery
   )}&n=${Math.min(20, Math.max(1, limit))}&p=1&_format=json&_marker=0&ctx=web6dot0&api_version=4`;
+
+  const timeoutSignal = AbortSignal.timeout(4500);
+  const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
   try {
     const res = await fetch(url, {
@@ -139,7 +147,7 @@ async function fetchJioSaavnSearchResults(query: string, limit = 10): Promise<Ji
         'User-Agent': USER_AGENT,
         Accept: 'application/json',
       },
-      signal: AbortSignal.timeout(4500),
+      signal: fetchSignal,
     });
     if (!res.ok) return [];
     const json = (await res.json()) as { results?: JioSaavnSongRaw[] };
@@ -147,13 +155,16 @@ async function fetchJioSaavnSearchResults(query: string, limit = 10): Promise<Ji
       return json.results;
     }
 
-    // Optional fallback via autocomplete.get + song.getDetails
+    if (signal?.aborted) return [];
+    const autoTimeout = AbortSignal.timeout(3500);
+    const autoSignal = signal ? AbortSignal.any([signal, autoTimeout]) : autoTimeout;
+
     const autoUrl = `https://www.jiosaavn.com/api.php?__call=autocomplete.get&query=${encodeURIComponent(
       cleanQuery
     )}&_format=json&_marker=0&ctx=web6dot0&api_version=4`;
     const autoRes = await fetch(autoUrl, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-      signal: AbortSignal.timeout(3500),
+      signal: autoSignal,
     });
     if (!autoRes.ok) return [];
     const autoJson = (await autoRes.json()) as {
@@ -163,14 +174,16 @@ async function fetchJioSaavnSearchResults(query: string, limit = 10): Promise<Ji
       .map((s) => s.id)
       .filter((id): id is string => Boolean(id))
       .slice(0, limit);
-    if (ids.length === 0) return [];
+    if (ids.length === 0 || signal?.aborted) return [];
 
+    const detTimeout = AbortSignal.timeout(3500);
+    const detSignal = signal ? AbortSignal.any([signal, detTimeout]) : detTimeout;
     const detailsUrl = `https://www.jiosaavn.com/api.php?__call=song.getDetails&pids=${encodeURIComponent(
       ids.join(',')
     )}&_format=json&_marker=0&ctx=web6dot0&api_version=4`;
     const detRes = await fetch(detailsUrl, {
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-      signal: AbortSignal.timeout(3500),
+      signal: detSignal,
     });
     if (!detRes.ok) return [];
     const detJson = (await detRes.json()) as { songs?: JioSaavnSongRaw[] };
@@ -241,86 +254,88 @@ export async function searchJioSaavnTracksByArtist(artistName: string, limit = 6
 export async function findBestJioSaavnMatch(
   artist: string,
   title: string,
-  expectedDurationSec = 0
+  expectedDurationSec = 0,
+  signal?: AbortSignal
 ): Promise<JioSaavnMatch | null> {
-  const query = `${artist} ${title}`.replace(/\s+/g, ' ').trim();
-  if (!query) return null;
+  const queries = generateSearchQueries({ artist, title }).slice(0, 2);
+  if (queries.length === 0) return null;
 
-  const rawList = await fetchJioSaavnSearchResults(query, 10);
-  if (rawList.length === 0) return null;
+  for (const query of queries) {
+    if (signal?.aborted) return null;
+    const rawList = await fetchJioSaavnSearchResults(query, 10, signal);
+    if (rawList.length === 0) continue;
 
-  const scored: {
-    raw: JioSaavnSongRaw;
-    title: string;
-    artist: string;
-    durSec: number;
-    candidates: string[];
-    score: number;
-  }[] = [];
+    const scored: {
+      raw: JioSaavnSongRaw;
+      title: string;
+      artist: string;
+      durSec: number;
+      candidates: string[];
+      score: number;
+    }[] = [];
 
-  for (const raw of rawList) {
-    const id = String(raw.id || '').trim();
-    const candTitle = decodeHtmlEntities(raw.title || raw.song || '');
-    const encrypted = raw.more_info?.encrypted_media_url || raw.encrypted_media_url || '';
-    const durSec = Number(raw.more_info?.duration || raw.duration || 0);
-    if (!id || !candTitle || !encrypted || !Number.isFinite(durSec) || durSec <= 45) continue;
+    for (const raw of rawList) {
+      const id = String(raw.id || '').trim();
+      const candTitle = decodeHtmlEntities(raw.title || raw.song || '');
+      const encrypted = raw.more_info?.encrypted_media_url || raw.encrypted_media_url || '';
+      const durSec = Number(raw.more_info?.duration || raw.duration || 0);
+      if (!id || !candTitle || !encrypted || !Number.isFinite(durSec) || durSec <= 45) continue;
 
-    // Filter obvious covers/karaoke unless target explicitly includes them
-    const candLower = candTitle.toLowerCase();
-    const targetLower = `${artist} ${title}`.toLowerCase();
-    if (
-      (candLower.includes('karaoke') ||
-        candLower.includes('instrumental') ||
-        candLower.includes('tribute') ||
-        candLower.includes('lofi')) &&
-      !targetLower.includes('karaoke') &&
-      !targetLower.includes('instrumental') &&
-      !targetLower.includes('lofi')
-    ) {
-      continue;
+      const candLower = candTitle.toLowerCase();
+      const targetLower = `${artist} ${title}`.toLowerCase();
+      if (
+        (candLower.includes('karaoke') ||
+          candLower.includes('instrumental') ||
+          candLower.includes('tribute') ||
+          candLower.includes('lofi')) &&
+        !targetLower.includes('karaoke') &&
+        !targetLower.includes('instrumental') &&
+        !targetLower.includes('lofi')
+      ) {
+        continue;
+      }
+
+      const decrypted = decryptDesEcbBase64(encrypted, DES_KEY);
+      const has320 =
+        raw.more_info?.['320kbps'] === 'true' ||
+        raw.more_info?.['320kbps'] === true ||
+        raw['320kbps'] === 'true' ||
+        raw['320kbps'] === true;
+      const candidates = buildQualityCandidates(decrypted, has320);
+      if (candidates.length === 0) continue;
+
+      const candArtist = extractSongArtists(raw);
+      let score = scoreTrackMatch(artist, title, candArtist, candTitle, durSec);
+
+      if (expectedDurationSec > 45 && Math.abs(durSec - expectedDurationSec) > 45) {
+        score -= 25;
+      }
+
+      if (score >= 64) {
+        scored.push({ raw, title: candTitle, artist: candArtist, durSec: Math.round(durSec), candidates, score });
+      }
     }
 
-    const decrypted = decryptDesEcbBase64(encrypted, DES_KEY);
-    const has320 =
-      raw.more_info?.['320kbps'] === 'true' ||
-      raw.more_info?.['320kbps'] === true ||
-      raw['320kbps'] === 'true' ||
-      raw['320kbps'] === true;
-    const candidates = buildQualityCandidates(decrypted, has320);
-    if (candidates.length === 0) continue;
+    scored.sort((a, b) => b.score - a.score);
 
-    const candArtist = extractSongArtists(raw);
-    let score = scoreTrackMatch(artist, title, candArtist, candTitle, durSec);
-
-    // Also require reasonable duration alignment when expectedDurationSec > 45
-    if (expectedDurationSec > 45 && Math.abs(durSec - expectedDurationSec) > 45) {
-      score -= 25;
-    }
-
-    // Strict threshold (>= 64) prevents mismatched artists/covers
-    if (score >= 64) {
-      scored.push({ raw, title: candTitle, artist: candArtist, durSec: Math.round(durSec), candidates, score });
-    }
-  }
-
-  scored.sort((a, b) => b.score - a.score);
-
-  for (const best of scored.slice(0, 2)) {
-    for (const candidateUrl of best.candidates) {
-      const check = await verifyAudioChunkReachable(candidateUrl, { userAgent: USER_AGENT });
-      if (check.ok) {
-        const coverUrl = best.raw.image
-          ? best.raw.image.replace('150x150', '500x500').replace('50x50', '500x500')
-          : undefined;
-        return {
-          jiosaavnId: String(best.raw.id),
-          title: best.title,
-          artist: best.artist,
-          album: best.raw.more_info?.album ? decodeHtmlEntities(best.raw.more_info.album) : undefined,
-          duration: best.durSec,
-          coverUrl,
-          audioUrl: `/api/audio-proxy?url=${encodeURIComponent(candidateUrl)}`,
-        };
+    for (const best of scored.slice(0, 2)) {
+      if (signal?.aborted) return null;
+      for (const candidateUrl of best.candidates) {
+        const check = await verifyAudioChunkReachable(candidateUrl, { userAgent: USER_AGENT }, signal);
+        if (check.ok) {
+          const coverUrl = best.raw.image
+            ? best.raw.image.replace('150x150', '500x500').replace('50x50', '500x500')
+            : undefined;
+          return {
+            jiosaavnId: String(best.raw.id),
+            title: best.title,
+            artist: best.artist,
+            album: best.raw.more_info?.album ? decodeHtmlEntities(best.raw.more_info.album) : undefined,
+            duration: best.durSec,
+            coverUrl,
+            audioUrl: `/api/audio-proxy?url=${encodeURIComponent(candidateUrl)}`,
+          };
+        }
       }
     }
   }

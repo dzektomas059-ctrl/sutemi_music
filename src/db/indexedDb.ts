@@ -124,6 +124,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   showHotkeysHint: true,
   preferHighQualityStream: true,
   enableYoutubeFallback: true,
+  enablePreviewFallback: true,
 };
 
 export function loadLocalSettings(): {
@@ -150,7 +151,12 @@ export function loadLocalSettings(): {
         onlyFullTracksInWave: parsedWave.onlyFullTracksInWave ?? true,
       },
       eqSettings: eqRaw ? { ...DEFAULT_EQ_SETTINGS, ...JSON.parse(eqRaw) } : DEFAULT_EQ_SETTINGS,
-      appSettings: { ...DEFAULT_APP_SETTINGS, ...parsedApp, brandTitle: migratedBrand },
+      appSettings: {
+        ...DEFAULT_APP_SETTINGS,
+        ...parsedApp,
+        brandTitle: migratedBrand,
+        enablePreviewFallback: parsedApp.enablePreviewFallback ?? true,
+      },
       volume: volRaw !== null ? Math.min(1, Math.max(0, Number(volRaw))) : 0.8,
     };
   } catch {

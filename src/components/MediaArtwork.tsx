@@ -1,40 +1,28 @@
 import React, { useState } from 'react';
 import { Music } from 'lucide-react';
+import { buildCoverProxyUrl } from '../utils/playbackMath';
 
 interface MediaArtworkProps {
   src?: string;
   alt: string;
+  fallbackQuery?: string;
   className?: string;
   rounded?: string;
   palette?: [string, string, string];
   sizeHint?: 'sm' | 'md' | 'lg';
 }
 
-function toSafeCoverSrc(src?: string): string {
-  if (!src) return '';
-  if (
-    src.startsWith('/') ||
-    src.startsWith('data:') ||
-    src.startsWith('blob:')
-  ) {
-    return src;
-  }
-  if (/^https?:\/\//i.test(src)) {
-    return `/api/cover-proxy?url=${encodeURIComponent(src)}`;
-  }
-  return src;
-}
-
 export function MediaArtwork({
   src,
   alt,
+  fallbackQuery,
   className = 'w-12 h-12',
   rounded = 'rounded-lg',
   palette = ['#FFDB4D', '#EC4899', '#3B0764'],
   sizeHint = 'md',
 }: MediaArtworkProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const safeSrc = toSafeCoverSrc(src);
+  const safeSrc = buildCoverProxyUrl(src, fallbackQuery);
   const failed = !safeSrc || failedSrc === safeSrc;
 
   if (failed) {
@@ -54,6 +42,7 @@ export function MediaArtwork({
 
   return (
     <img
+      key={safeSrc}
       src={safeSrc}
       alt={alt}
       decoding="async"

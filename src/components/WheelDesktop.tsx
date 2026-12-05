@@ -16,6 +16,7 @@ interface WheelDesktopProps {
   shaking: boolean;
   isWaveLoading?: boolean;
   onSelectWave: (wave: WavePreset) => void;
+  onPrefetchWave?: (wave: WavePreset) => void;
   onShakeWave: () => void;
   onBackToUsual: () => void;
 }
@@ -26,6 +27,7 @@ export function WheelDesktop({
   shaking,
   isWaveLoading = false,
   onSelectWave,
+  onPrefetchWave,
   onShakeWave,
   onBackToUsual,
 }: WheelDesktopProps) {
@@ -292,8 +294,12 @@ export function WheelDesktop({
         const handleClick = () => {
           if (dragMovedRef.current) return;
           if (entry.kind === 'shake') {
-            pendingEntryIdRef.current = null;
-            centerToIndex(idx, entries.length);
+            if (activeWaveId === 'my-wave') {
+              pendingEntryIdRef.current = null;
+              centerToIndex(idx, entries.length);
+            } else {
+              pendingEntryIdRef.current = 'wheel-shake';
+            }
             onShakeWave();
           } else if (entry.kind === 'back') {
             pendingEntryIdRef.current = 'wheel-shake';
@@ -318,6 +324,26 @@ export function WheelDesktop({
             key={entry.id}
             type="button"
             onClick={handleClick}
+            onMouseEnter={() => {
+              if (
+                entry.kind === 'wave' &&
+                !entry.wave.isSpecial &&
+                !entry.wave.isDuo &&
+                entry.wave.id !== activeWaveId
+              ) {
+                onPrefetchWave?.(entry.wave);
+              }
+            }}
+            onFocus={() => {
+              if (
+                entry.kind === 'wave' &&
+                !entry.wave.isSpecial &&
+                !entry.wave.isDuo &&
+                entry.wave.id !== activeWaveId
+              ) {
+                onPrefetchWave?.(entry.wave);
+              }
+            }}
             data-wheel-id={entry.id}
             data-wheel-index={idx}
             data-wheel-centered={isCentered ? 'true' : 'false'}
@@ -351,6 +377,7 @@ export function WheelDesktop({
                   <MediaArtwork
                     src={entry.wave.avatarUrl}
                     alt={entry.wave.title}
+                    fallbackQuery={entry.wave.artistName || entry.wave.title}
                     className="w-full h-full"
                     rounded="rounded-full"
                     palette={entry.wave.colors}

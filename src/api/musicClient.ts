@@ -23,22 +23,15 @@ import type {
   WaveSettings,
 } from '../types/music';
 
-export async function searchMusicApi(query: string): Promise<{
-  tracks: Track[];
-  artists: Artist[];
-  albums: Album[];
-  playlists: Playlist[];
-}> {
+export async function searchMusicApi(
+  query: string,
+  signal?: AbortSignal
+): Promise<import('../types/music').SearchResultsBundle> {
   try {
-    const res = await fetch(`/api/music/search?q=${encodeURIComponent(query)}`);
+    const res = await fetch(`/api/music/search?q=${encodeURIComponent(query)}`, { signal });
     if (!res.ok) throw new Error('Search request failed');
-    const data = (await res.json()) as {
-      tracks: Track[];
-      artists: Artist[];
-      albums: Album[];
-      playlists: Playlist[];
-    };
-    if (data.tracks.length === 0) {
+    const data = (await res.json()) as import('../types/music').SearchResultsBundle;
+    if ((data.tracks?.length || 0) === 0 && (data.podcasts?.length || 0) === 0) {
       const qLower = query.toLowerCase();
       return {
         tracks: SEED_TRACKS.filter(
@@ -50,10 +43,15 @@ export async function searchMusicApi(query: string): Promise<{
         artists: [],
         albums: NEW_RELEASES_ALBUMS.filter((a) => a.title.toLowerCase().includes(qLower)),
         playlists: CURATED_PLAYLISTS.filter((p) => p.title.toLowerCase().includes(qLower)),
+        podcasts: [],
+        phase: 'complete',
       };
     }
     return data;
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return { tracks: [], artists: [], albums: [], playlists: [], podcasts: [], phase: 'complete' };
+    }
     const qLower = query.toLowerCase();
     return {
       tracks: SEED_TRACKS.filter(
@@ -65,7 +63,90 @@ export async function searchMusicApi(query: string): Promise<{
       artists: [],
       albums: NEW_RELEASES_ALBUMS,
       playlists: CURATED_PLAYLISTS,
+      podcasts: [],
+      phase: 'complete',
     };
+  }
+}
+
+export async function searchMusicStreamApi(
+  query: string,
+  options: {
+    signal?: AbortSignal;
+    onUpdate: (bundle: import('../types/music').SearchResultsBundle) => void;
+  }
+): Promise<import('../types/music').SearchResultsBundle> {
+  const { signal, onUpdate } = options;
+  try {
+    const res = await fetch(`/api/music/search/stream?q=${encodeURIComponent(query)}`, {
+      signal,
+      headers: { Accept: 'text/event-stream' },
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !res.body || !contentType.includes('text/event-stream')) {
+      const fallback = await searchMusicApi(query, signal);
+      if (!signal?.aborted) onUpdate(fallback);
+      return fallback;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let latest: import('../types/music').SearchResultsBundle = {
+      tracks: [],
+      artists: [],
+      albums: [],
+      playlists: [],
+      podcasts: [],
+      phase: 'fast',
+    };
+
+    const processEventBlock = (block: string) => {
+      const lines = block.split(/\r?\n/);
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice('event:'.length).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice('data:'.length).trim());
+        }
+      }
+      if (eventName === 'results' && dataLines.length > 0) {
+        try {
+          const parsed = JSON.parse(dataLines.join('\n')) as import('../types/music').SearchResultsBundle;
+          latest = parsed;
+          if (!signal?.aborted) {
+            onUpdate(parsed);
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundaryIdx: number;
+      while ((boundaryIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, boundaryIdx);
+        buffer = buffer.slice(boundaryIdx + 2);
+        if (block.trim()) processEventBlock(block);
+      }
+    }
+    if (buffer.trim()) {
+      processEventBlock(buffer);
+    }
+    return latest;
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return { tracks: [], artists: [], albums: [], playlists: [], podcasts: [], phase: 'complete' };
+    }
+    const fallback = await searchMusicApi(query, signal);
+    if (!signal?.aborted) onUpdate(fallback);
+    return fallback;
   }
 }
 
@@ -312,6 +393,8 @@ export interface UnifiedResolveResult {
     | 'local'
     | 'cache'
     | 'navidrome'
+    | 'hifi'
+    | 'yandex'
     | 'audius'
     | 'soundcloud'
     | 'jiosaavn'
@@ -327,9 +410,15 @@ export interface UnifiedResolveResult {
   audiusId?: string;
   soundcloudId?: string;
   jiosaavnId?: string;
+  hifiId?: string;
+  yandexId?: string;
   localServerId?: string;
   navidromeId?: string;
   cacheTrackKey?: string;
+  bitrateKbps?: number;
+  codec?: string;
+  resolvedLatencyMs?: number;
+  providerDiagnostics?: import('../types/music').ProviderDiagnosticEntry[];
   fallbackReason?: string;
   error?: string;
 }
@@ -341,23 +430,32 @@ export async function resolvePlaybackApi(params: {
   duration?: number;
   allowYoutube?: boolean;
   youtubeVideoId?: string;
+  isrc?: string;
+  yandexId?: string;
+  enablePreviewFallback?: boolean;
+  preferredQuality?: 'lossless' | 'high' | 'standard';
   excludeSources?: string[];
   preferredSource?:
     | 'auto'
     | 'local'
     | 'cache'
     | 'navidrome'
+    | 'hifi'
+    | 'yandex'
     | 'audius'
     | 'soundcloud'
     | 'jiosaavn'
     | 'youtube'
     | 'preview';
+  signal?: AbortSignal;
 }): Promise<UnifiedResolveResult | null> {
   try {
+    const { signal, ...body } = params;
     const res = await fetch('/api/playback/resolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
+      body: JSON.stringify(body),
+      signal,
     });
     if (!res.ok) return null;
     return (await res.json()) as UnifiedResolveResult;
@@ -373,6 +471,7 @@ export async function prefetchPlaybackApi(params: {
   duration?: number;
   allowYoutube?: boolean;
   youtubeVideoId?: string;
+  isrc?: string;
 }): Promise<void> {
   try {
     await fetch('/api/playback/prefetch', {
@@ -392,6 +491,8 @@ export async function prefetchHeadApi(params: {
   duration?: number;
   allowYoutube?: boolean;
   youtubeVideoId?: string;
+  isrc?: string;
+  keepTrackKeys?: string[];
 }): Promise<{ warmed: boolean; resolvedSource: string }> {
   try {
     const res = await fetch('/api/playback/prefetch-head', {
@@ -428,6 +529,40 @@ export async function refreshSourceDiagnosticsApi(): Promise<import('../types/mu
   }
 }
 
+export async function testInstancesApi(): Promise<{
+  results: import('../types/music').InstanceHealthResult[];
+  status?: import('../types/music').SourcesStatus;
+}> {
+  try {
+    const res = await fetch('/api/sources/test-instances', { method: 'POST' });
+    if (!res.ok) return { results: [] };
+    return (await res.json()) as {
+      results: import('../types/music').InstanceHealthResult[];
+      status?: import('../types/music').SourcesStatus;
+    };
+  } catch {
+    return { results: [] };
+  }
+}
+
+export async function updateYtDlpApi(): Promise<{
+  ok: boolean;
+  output: string;
+  status?: import('../types/music').SourcesStatus;
+}> {
+  try {
+    const res = await fetch('/api/sources/update-ytdlp', { method: 'POST' });
+    if (!res.ok) return { ok: false, output: 'Ошибка запроса обновления yt-dlp' };
+    return (await res.json()) as {
+      ok: boolean;
+      output: string;
+      status?: import('../types/music').SourcesStatus;
+    };
+  } catch {
+    return { ok: false, output: 'Ошибка соединения с сервером' };
+  }
+}
+
 export async function updateSourcesConfigApi(payload: {
   localMusicDir?: string;
   navidromeUrl?: string;
@@ -437,6 +572,17 @@ export async function updateSourcesConfigApi(payload: {
   clearYoutubeKey?: boolean;
   audioCacheMaxMb?: number;
   poTokenUrl?: string;
+  cookiesTxtContent?: string;
+  clearYoutubeCookies?: boolean;
+  cookiesFromBrowser?: import('../types/music').BrowserCookiesSource;
+  yandexMusicToken?: string;
+  clearYandexMusicToken?: boolean;
+  spotifyClientId?: string;
+  spotifyClientSecret?: string;
+  clearSpotifyCredentials?: boolean;
+  hifiInstances?: string[];
+  pipedInstances?: string[];
+  invidiousInstances?: string[];
 }): Promise<{ status?: import('../types/music').SourcesStatus; error?: string }> {
   try {
     const res = await fetch('/api/sources/config', {

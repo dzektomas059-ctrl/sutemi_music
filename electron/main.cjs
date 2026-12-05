@@ -174,6 +174,14 @@ if (!gotSingleInstanceLock) {
     });
   });
 
+  app.on('before-quit', () => {
+    try {
+      globalThis.__sutemiCleanupProcesses?.();
+    } catch {
+      // ignore cleanup error on quit
+    }
+  });
+
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
       app.quit();

@@ -174,7 +174,8 @@ export function buildWaveSeedList(
     selected.push(wave.artistName.split(/,|&|\s+(?:feat\.?|ft\.?)\s+/i)[0].trim());
   }
 
-  if (settings.character !== 'unfamiliar' && (wave.id === 'my-wave' || !wave.artistName)) {
+  // Only "Моя волна" mixes personal user liked/history artists; genre/mood presets stay genre-pure
+  if (settings.character !== 'unfamiliar' && wave.id === 'my-wave') {
     const shuffledUserArtists = shuffleArray(uniqueArtists);
     for (const artist of shuffledUserArtists) {
       if (!selected.includes(artist)) {
@@ -184,8 +185,8 @@ export function buildWaveSeedList(
     }
   }
 
-  // Supplement with genre/language tags only when no artist seeds exist (for test compatibility & cold start)
-  if (selected.length < 5 && !wave.artistName && uniqueArtists.length <= 2) {
+  // Supplement with genre/language tags only when no artist seeds exist for My Wave (for cold start & test compatibility)
+  if (wave.id === 'my-wave' && selected.length < 5 && !wave.artistName && uniqueArtists.length <= 2) {
     const langPrefix = LANG_TAGS[settings.language];
     const moodSuffix = MOOD_TAGS[settings.mood];
     const actSuffix = ACTIVITY_TAGS[settings.activity];
