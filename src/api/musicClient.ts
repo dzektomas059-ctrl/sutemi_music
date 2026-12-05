@@ -705,6 +705,7 @@ export async function syncLibraryLikeApi(track: Track, liked: boolean): Promise<
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ track, liked }),
+      keepalive: true,
     });
   } catch {
     // non-fatal offline fallback

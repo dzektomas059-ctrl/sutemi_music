@@ -344,7 +344,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     if (exists) {
       set((s) => ({ likedTracks: s.likedTracks.filter((t) => t.id !== track.id) }));
       await dbStore.removeLike(track.id);
-      void syncLibraryLikeApi(sanitizeTrackForPersistence(track), false);
+      await syncLibraryLikeApi(sanitizeTrackForPersistence(track), false);
       return false;
     } else {
       const cleanTrack = { ...track };
@@ -354,7 +354,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       }));
       await dbStore.putLike(sanitizeTrackForPersistence(cleanTrack));
       await dbStore.removeDislike(track.id);
-      void syncLibraryLikeApi(sanitizeTrackForPersistence(cleanTrack), true);
+      await syncLibraryLikeApi(sanitizeTrackForPersistence(cleanTrack), true);
       return true;
     }
   },
